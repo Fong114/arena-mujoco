@@ -413,3 +413,26 @@ def test_contact_sensor_on_tool_detects_child_finger_contact(store: SceneStore):
     assert {contact.collision1.name, contact.collision2.name} == {'finger', 'handle'}
     assert len(contact.wrenches) == len(contact.positions)
     assert len(contact.wrenches) > 0
+
+
+def test_contact_sensor_leaves_out_child_bodies_on_joints(store: SceneStore):
+    grey = [0.5, 0.5, 0.5, 1.0]
+
+    def tool_with_hinged_finger(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        tool = spec.worldbody.add_body(name='tool', pos=[0.0, 0.0, 1.0])
+        finger = tool.add_body(name='finger')
+        finger.add_joint(type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0.0, 0.0, 1.0])
+        finger.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1], rgba=grey)
+        return tool
+
+    store.add_body(0, tool_with_hinged_finger)
+    store.add_body(0, _box('handle', (0.19, 0.0, 1.0), (0.1, 0.1, 0.1), grey, free=True))
+    store.recompile(0)
+    store.step(1)
+
+    model, data = store.get_model(0), store.get_data(0)
+    tool_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'tool')
+    finger_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'finger')
+
+    assert len(outside_contacts(model, data, finger_id)) > 0
+    assert len(outside_contacts(model, data, tool_id)) == 0

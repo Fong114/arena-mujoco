@@ -24,24 +24,21 @@ if TYPE_CHECKING:
 _DEFAULT_RATE_HZ = 50.0
 
 
+def welded_bodies(model: mujoco.MjModel, body_id: int) -> list[int]:
+    """body_id and every descendant joined to it through fixed joints only, the bodies Gazebo lumps into one link."""
+    welded = [body_id]
+    for parent in welded:
+        welded.extend(int(child) for child in np.flatnonzero((model.body_parentid == parent) & (model.body_jntnum == 0)) if child != parent)
+    return welded
+
+
 def outside_contacts(model: mujoco.MjModel, data: mujoco.MjData, body_id: int) -> np.ndarray:
-    """Rows (contact index, geom of body_id, other geom) for every penetrating contact with a geom outside body_id's kinematic tree."""
+    """Rows (contact index, geom of the link, other geom) for every penetrating contact of body_id's welded bodies with a geom outside its kinematic tree."""
     if data.ncon == 0:
         return np.empty((0, 3), dtype=int)
     geoms = data.contact.geom
     bodies = model.geom_bodyid[geoms]
-    own_body_ids = {int(body_id)}
-    pending = [int(body_id)]
-
-    while pending:
-        parent = pending.pop()
-        for child in np.flatnonzero(model.body_parentid == parent):
-            child_id = int(child)
-            if child_id not in own_body_ids:
-                own_body_ids.add(child_id)
-                pending.append(child_id)
-
-    own = np.isin(bodies, list(own_body_ids))
+    own = np.isin(bodies, welded_bodies(model, body_id))
     outside = model.body_rootid[bodies] != model.body_rootid[body_id]
     touching = data.contact.dist <= 0.0
     first = np.flatnonzero(own[:, 0] & outside[:, 1] & touching)
@@ -100,7 +97,7 @@ def contacts_message(model: mujoco.MjModel, data: mujoco.MjData, body_id: int, h
 
 @register_sensor(SensorType.CONTACT)
 class ContactPublisher(SensorPublisher):
-    """Publishes the contacts between the sensor frame's link and anything but its own robot, an empty list while it touches nothing."""
+    """Publishes the contacts between the sensor frame's link (with the bodies welded to it) and anything but its own robot, an empty list while it touches nothing."""
 
     def __init__(
         self,
