@@ -5,7 +5,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from arena_mujoco.scene import _LIBC, MOVING_BODY_KG, PHYSICS_DT, RejectedBodies, SceneStore
+from arena_mujoco.scene import _LIBC, MOVING_BODY_KG, LoopRates, RejectedBodies, SceneStore
 
 
 def _box(name: str, pos: tuple[float, float, float], free: bool = False):
@@ -85,7 +85,7 @@ def test_step_advances_one_clock_for_every_env(store: SceneStore):
     store.step(10)
     store.ensure_env(1)
     store.step(15)
-    assert store.time == pytest.approx(25 * PHYSICS_DT)
+    assert store.time == pytest.approx(25 * store.rates.physics)
     assert store.get_clock_time(0) == store.get_clock_time(1) == store.time
     assert store.get_data(1).time == pytest.approx(store.time)
 
@@ -294,3 +294,33 @@ def test_discarding_a_spawn_frees_what_it_added(store: SceneStore):
     assert not store.find(0, 'hulled')
     assert not store.get_spec(0).meshes
     assert _rss_mb() - before < 8.0
+
+
+def test_loop_rates_default_to_one_render_per_tick():
+    rates = LoopRates()
+    assert (rates.steps_per_tick, rates.ticks_per_render) == (10, 1)
+
+
+def test_set_rates_changes_step_and_existing_model_timestep(store: SceneStore):
+    store.set_rates(LoopRates(0.001, 0.02, 0.04))
+    assert store.get_model(0).opt.timestep == pytest.approx(0.001)
+    store.step(5)
+    assert store.time == pytest.approx(0.005)
+    assert (store.rates.steps_per_tick, store.rates.ticks_per_render) == (20, 2)
+
+
+def test_set_rates_reaches_envs_compiled_later(store: SceneStore):
+    store.set_rates(LoopRates(0.004, 0.02, 0.02))
+    store.ensure_env(1)
+    assert store.get_model(1).opt.timestep == pytest.approx(0.004)
+
+
+@pytest.mark.parametrize(
+    'rates',
+    [LoopRates(0.0, 0.02, 0.02), LoopRates(0.002, 0.015, 0.015), LoopRates(0.002, 0.02, 0.03)],
+)
+def test_set_rates_rejects_inconsistent_periods_and_changes_nothing(store: SceneStore, rates: LoopRates):
+    with pytest.raises(ValueError, match='dt\\.'):
+        store.set_rates(rates)
+    assert store.rates == LoopRates()
+    assert store.get_model(0).opt.timestep == pytest.approx(0.002)

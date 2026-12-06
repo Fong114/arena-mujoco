@@ -25,7 +25,6 @@ _MOCAP_PARK = (0.0, 0.0, -1000.0)
 _MOCAP_CAPSULE_SIZE = (0.25, 0.6)
 MOCAP_CAPSULE_SUFFIX = '_capsule'
 
-PHYSICS_DT = 0.002
 MOVING_BODY_KG = 1000.0
 GROUND_Z = -3.0
 
@@ -90,6 +89,39 @@ class AssetCache:
         self._pending.clear()
 
 
+@dataclass(frozen=True)
+class LoopRates:
+    """Physics step, ROS tick and camera frame periods in seconds."""
+
+    physics: float = 0.002
+    ros: float = 0.02
+    render: float = 0.02
+
+    @property
+    def steps_per_tick(self) -> int:
+        """Physics steps in one ROS tick."""
+        return round(self.ros / self.physics)
+
+    @property
+    def ticks_per_render(self) -> int:
+        """ROS ticks between camera frames."""
+        return round(self.render / self.ros)
+
+    def validate(self) -> None:
+        """Raise ValueError unless every period is positive, ros a whole multiple of physics and render of ros."""
+        if min(self.physics, self.ros, self.render) <= 0:
+            raise ValueError(f'dt.physics {self.physics}, dt.ros {self.ros} and dt.render {self.render} must all be positive')
+        if not _whole_ratio(self.ros, self.physics):
+            raise ValueError(f'dt.ros {self.ros} is not a whole multiple of dt.physics {self.physics}')
+        if not _whole_ratio(self.render, self.ros):
+            raise ValueError(f'dt.render {self.render} is not a whole multiple of dt.ros {self.ros}')
+
+
+def _whole_ratio(value: float, base: float) -> bool:
+    ratio = value / base
+    return round(ratio) >= 1 and abs(ratio - round(ratio)) <= 1e-9 * round(ratio)
+
+
 @dataclass
 class _Carry:
     """One body held by a hand body: its pose in the hand frame and the collision bits it gave up."""
@@ -110,9 +142,9 @@ class _Carry:
 class _EnvScene:
     """Self-contained MuJoCo state for one env, isolated so a recompile never touches a sibling."""
 
-    def __init__(self, env_id: int, capture_size: tuple[int, int]) -> None:
+    def __init__(self, env_id: int, capture_size: tuple[int, int], timestep: float) -> None:
         self.env_id = env_id
-        self.spec: mujoco.MjSpec = _new_world_spec(capture_size)
+        self.spec: mujoco.MjSpec = _new_world_spec(capture_size, timestep)
         self.model: mujoco.MjModel | None = None
         self.data: mujoco.MjData | None = None
         self.names: set[str] = set()
@@ -132,11 +164,11 @@ class _EnvScene:
         self.carried: dict[str, _Carry] = {}
 
 
-def _new_world_spec(capture_size: tuple[int, int]) -> mujoco.MjSpec:
+def _new_world_spec(capture_size: tuple[int, int], timestep: float) -> mujoco.MjSpec:
     """Build a fresh spec with a ground plane, the default lighting and the spare lights world lights are written into."""
     spec = mujoco.MjSpec()
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.option.timestep = PHYSICS_DT
+    spec.option.timestep = timestep
     spec.stat.extent = _RENDER_EXTENT_M
     spec.visual.map.znear = _RENDER_ZNEAR_M / _RENDER_EXTENT_M
     spec.visual.quality.numquads = _BOX_FACE_QUADS
@@ -313,17 +345,27 @@ def _step_scene(scene: _EnvScene, n: int) -> None:
 class SceneStore:
     """Per-env MuJoCo scene registry owning one MjModel/MjData per env."""
 
-    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE) -> None:
+    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE, rates: LoopRates | None = None) -> None:
         self.capture_size = capture_size
+        self.rates = rates or LoopRates()
         self._envs: dict[int, _EnvScene] = {}
         self.time = 0.0
         self._pool = ThreadPoolExecutor(max_workers=_STEP_WORKERS, thread_name_prefix='mj_step')
+
+    def set_rates(self, rates: LoopRates) -> None:
+        """Apply rates to every env, existing models included, raising ValueError for an inconsistent set."""
+        rates.validate()
+        self.rates = rates
+        for scene in self._envs.values():
+            scene.spec.option.timestep = rates.physics
+            if scene.model is not None:
+                scene.model.opt.timestep = rates.physics
 
     def ensure_env(self, env_id: int) -> None:
         """Create and compile an empty scene for env_id if it does not exist yet."""
         if env_id in self._envs:
             return
-        scene = _EnvScene(env_id, self.capture_size)
+        scene = _EnvScene(env_id, self.capture_size, self.rates.physics)
         self._envs[env_id] = scene
         self.recompile(env_id)
         assert scene.data is not None
@@ -647,7 +689,7 @@ class SceneStore:
 
     def step(self, n: int = 1) -> None:
         """Advance every env n physics steps, envs in parallel (mj_step releases the GIL)."""
-        self.time += n * PHYSICS_DT
+        self.time += n * self.rates.physics
         scenes = [scene for scene in self._envs.values() if scene.model is not None and scene.data is not None]
         if len(scenes) == 1:
             _step_scene(scenes[0], n)
@@ -884,6 +926,7 @@ def parse_capture_size(value: str) -> tuple[int, int]:
 
 __all__ = [
     'AssetCache',
+    'LoopRates',
     'RejectedBodies',
     'SceneStore',
     'DEFAULT_CAPTURE_SIZE',

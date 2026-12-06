@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import attrs
 import mujoco
@@ -52,6 +52,8 @@ def sensor_pose(urdf_sensor: UrdfSensor | None) -> tuple[list[float], np.ndarray
 
 class SensorPublisher(abc.ABC):
     """One sensor instance bound to one robot in one env."""
+
+    camera: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -249,12 +251,17 @@ def _sensor_pump() -> None:
     """pump: publish every active sensor whose rate window has elapsed."""
     store = get_scene_store()
     now = store.time
+    global _ticks
+    render_due = _ticks % store.rates.ticks_per_render == 0
+    _ticks += 1
     for (env_id, _tf_prefix), publishers in _active.items():
         model = store.get_model(env_id)
         data = store.get_data(env_id)
         if model is None or data is None:
             continue
         for pub in publishers:
+            if pub.camera and not render_due:
+                continue
             due = _next_due.get(id(pub), 0.0)
             if now < due - _RATE_SLACK_S:
                 continue
@@ -267,6 +274,8 @@ def _sensor_pump() -> None:
 
 
 _next_due: dict[int, float] = {}
+
+_ticks = 0
 
 _installed = False
 

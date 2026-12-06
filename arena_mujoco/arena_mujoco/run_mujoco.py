@@ -15,7 +15,7 @@ import rclpy  # noqa: E402
 import rclpy.node  # noqa: E402
 import rosgraph_msgs.msg  # noqa: E402
 import std_srvs.srv  # noqa: E402
-from arena_mujoco_msgs.srv import DeletePrims, ResetWorld, Step  # noqa: E402
+from arena_mujoco_msgs.srv import DeletePrims, ResetWorld, SetLoopRates, Step  # noqa: E402
 from arena_people_msgs.msg import Pedestrians  # noqa: E402
 from rclpy.executors import ExternalShutdownException  # noqa: E402
 
@@ -24,7 +24,7 @@ import arena_mujoco.odom  # noqa: F401, E402 (registers post_spawn + pump hooks 
 import arena_mujoco.sensors  # noqa: E402
 from arena_mujoco import context, hooks  # noqa: E402
 from arena_mujoco.lights import lighting  # noqa: E402
-from arena_mujoco.scene import PHYSICS_DT, SceneStore, parse_capture_size  # noqa: E402
+from arena_mujoco.scene import LoopRates, SceneStore, parse_capture_size  # noqa: E402
 from arena_mujoco.services import services  # noqa: E402
 from arena_mujoco.services.Articulated import forget_articulated  # noqa: E402
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP  # noqa: E402
@@ -38,11 +38,7 @@ try:
 except Exception:  # noqa: BLE001 - a missing GL stack must not break headless runs
     _mj_viewer = None
 
-_STEP_PERIOD_S = 0.02
-
 _VIEWER_PERIOD_S = 1.0 / 30.0
-
-_STEPS_PER_TICK = int(_STEP_PERIOD_S / PHYSICS_DT)
 
 _VIEWER_ENV = 0
 _VIEWER_ELEVATION_DEG = -50.0
@@ -113,6 +109,12 @@ class MujocoController(rclpy.node.Node):
             self._cb_step,
             qos_profile=SERVICE_QOS,
         )
+        self.__set_loop_rates_srv = self.create_service(
+            SetLoopRates,
+            'mujoco/SetLoopRates',
+            self._cb_set_loop_rates,
+            qos_profile=SERVICE_QOS,
+        )
         self.__reset_world_srv = self.create_service(
             ResetWorld,
             'mujoco/ResetWorld',
@@ -132,7 +134,8 @@ class MujocoController(rclpy.node.Node):
         self._peds_sub = self.create_subscription(Pedestrians, '/mujoco/arena_peds', self._cb_peds, 10)
         self._clock_pub = self.create_publisher(rosgraph_msgs.msg.Clock, '/clock', 10)
         self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer)
-        self.create_timer(_STEP_PERIOD_S, self._tick)
+        self._steps_per_tick = scene_store.rates.steps_per_tick
+        self._timer = self.create_timer(scene_store.rates.ros, self._tick)
 
     def _cb_pause(
         self,
@@ -149,6 +152,25 @@ class MujocoController(rclpy.node.Node):
         response: std_srvs.srv.Trigger.Response,
     ) -> std_srvs.srv.Trigger.Response:
         self._paused = False
+        response.success = True
+        return response
+
+    def _cb_set_loop_rates(
+        self,
+        request: SetLoopRates.Request,
+        response: SetLoopRates.Response,
+    ) -> SetLoopRates.Response:
+        rates = LoopRates(request.physics, request.ros, request.render)
+        try:
+            self._scene_store.set_rates(rates)
+        except ValueError as exc:
+            response.success = False
+            response.message = str(exc)
+            return response
+        self._steps_per_tick = rates.steps_per_tick
+        self.destroy_timer(self._timer)
+        self._timer = self.create_timer(rates.ros, self._tick)
+        self.get_logger().info(f'loop periods: dt.physics {rates.physics} s, dt.ros {rates.ros} s, dt.render {rates.render} s')
         response.success = True
         return response
 
@@ -209,7 +231,7 @@ class MujocoController(rclpy.node.Node):
         if self._paused:
             hooks.run_pumps()
         else:
-            self._advance(_STEPS_PER_TICK)
+            self._advance(self._steps_per_tick)
         self._viewport.release()
         self._viewport.apply()
         self._update_viewer()
@@ -217,7 +239,7 @@ class MujocoController(rclpy.node.Node):
     def _advance(self, n: int) -> None:
         """Step every env n physics steps, draining the pumps before publishing /clock for each tick."""
         while n > 0:
-            chunk = min(n, _STEPS_PER_TICK)
+            chunk = min(n, self._steps_per_tick)
             self._scene_store.step(chunk)
             hooks.run_pumps()
             self._publish_clock()

@@ -56,9 +56,9 @@ Modules register themselves at import time (`control.py`, `odom.py`, `sensors/__
 
 ## Physics step loop
 
-`MujocoController._advance(n)` is the one stepping path. It works through `n` physics steps (`dt = 0.002 s`, pinned in `scene.PHYSICS_DT`) in ticks of 10 steps, and after each tick drains the pumps (control commands, joint states, odom and TF, sensors) and then publishes `/clock` from the store clock. Odom and TF go out on every tick, the transforms of all robots in one `/tf` message (every nav2 node of every env subscribes to `/tf`, so a message per robot made publishing the server's main cost at 8 envs), including the short last tick of a lockstep window, so the clock never runs ahead of the latest transform. A consumer that looks a transform up at `now()` would otherwise wait in sim time while the held sim waits for that consumer. Sensors and odom rate-limit on sim time, so their cadence is the same at any real-time factor.
+`MujocoController._advance(n)` is the one stepping path. It works through `n` physics steps (`dt.physics`, default 0.002 s, `SceneStore.rates`) in ticks of `dt.ros / dt.physics` steps (10 by default), and after each tick drains the pumps (control commands, joint states, odom and TF, sensors) and then publishes `/clock` from the store clock. Odom and TF go out on every tick, the transforms of all robots in one `/tf` message (every nav2 node of every env subscribes to `/tf`, so a message per robot made publishing the server's main cost at 8 envs), including the short last tick of a lockstep window, so the clock never runs ahead of the latest transform. A consumer that looks a transform up at `now()` would otherwise wait in sim time while the held sim waits for that consumer. Sensors and odom rate-limit on sim time, so their cadence is the same at any real-time factor.
 
-- Free-running: a 50 Hz wall timer calls `_advance(10)`, one tick per 20 ms, real-time factor 1.
+- Free-running: a wall timer at `dt.ros` (default 20 ms, 50 Hz) calls `_advance` for one tick, real-time factor 1. The server starts at `dt.physics` 0.002, `dt.ros` 0.02 and `dt.render` 0.02, and arena_runtime sets them through `mujoco/SetLoopRates` from the `sim.dt` launch keys. The service rejects non-positive periods and a `dt.ros` or `dt.render` that is not a whole multiple of its base, changing nothing, and on success retimes every env model, the tick timer and the camera gating.
 - Paused: the timer only drains the pumps, so joint states keep flowing to the controller_manager while the clock stands still.
 - Lockstep: `mujoco/Step n` calls `_advance(n)` regardless of the pause flag and answers the clock it reached. `MujocoHost.step_seconds` drives it, so `arena lockstep` and the benchmark runner step MuJoCo like the other simulators.
 
@@ -75,6 +75,7 @@ All services are on the global `/mujoco/` namespace. `env_id` selects the target
 | `mujoco/PauseSimulation` | `std_srvs/Trigger` | Halt step loop |
 | `mujoco/UnpauseSimulation` | `std_srvs/Trigger` | Resume step loop |
 | `mujoco/Step` | `arena_mujoco_msgs/Step` | Advance all envs by `n` steps (RL determinism) |
+| `mujoco/SetLoopRates` | `arena_mujoco_msgs/SetLoopRates` | Set the physics, ROS tick and camera frame periods |
 | `mujoco/ResetWorld` | `arena_mujoco_msgs/ResetWorld` | Prefix-delete all bodies for `env_id`, drop its lights, recompile |
 | `mujoco/DeletePrims` | `arena_mujoco_msgs/DeletePrims` | Delete named bodies; trailing `/` triggers prefix delete |
 
@@ -261,7 +262,7 @@ The external `controller_manager` (launched by `MujocoSimulator._launch_robot_st
 
 **Mounting.** Every sensor sits at the `<pose>` of its backing URDF `<sensor>` on that element's `<gazebo reference>` link (the child link when the reference names a joint), which is where Gazebo measures from. Without a backing element it sits at the origin of its `SensorSpec.frame` link, and on the robot root when the model has no such body. Messages are stamped with `SensorSpec.frame` and sim time.
 
-**Rates.** The pump runs once per 20 ms tick and publishes a sensor when its next due time has passed, so the average rate is exact (a 30 Hz camera alternates 20 and 40 ms gaps) and nothing publishes above 50 Hz.
+**Rates.** The pump runs once per `dt.ros` tick (20 ms by default) and publishes a sensor when its next due time has passed, so the average rate is exact (a 30 Hz camera alternates 20 and 40 ms gaps) and nothing publishes above the tick rate. Camera sensors publish only on every `dt.render / dt.ros`-th tick (every tick by default).
 
 **Lidar.** Each lidar takes its own beam count, angle limits (both ends included), ring elevations, range limits and rate from its URDF sensor element, and falls back to the robot's `caps/mobile.yaml` `laser:` block and then to a 360 beam ring. `LaserScan` carries the ring `ros_gz_bridge` picks from a multi-ring scan (index `rings // 2`). `PointCloud2` carries every ring, cast only while subscribed. Ranges follow REP 117: `+inf` without a return inside the maximum, `-inf` below the minimum. The lidar does not see the robot that carries it: for the cast it moves that robot's geoms into geom group 5, which the ray mask skips together with group 2 (ceilings) and group 3 (collision hulls). Other robots, pedestrian capsules and obstacle meshes stay visible. A fan of 1024 rays or more is split over up to 8 threads, each casting on its own copy of the `MjData` (`mj_multiRay` keeps scratch memory there): the jackal's 10240 rays against 30 hospital meshes take 8 ms instead of 32 ms.
 

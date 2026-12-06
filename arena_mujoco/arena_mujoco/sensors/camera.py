@@ -136,6 +136,7 @@ class _CameraPublisher(SensorPublisher):
     """Publisher on a camera shared by every spec with the same backing sensor."""
 
     _MSG_TYPE: type
+    camera = True
 
     def __init__(
         self,
