@@ -16,7 +16,7 @@ import rclpy.node  # noqa: E402
 import rosgraph_msgs.msg  # noqa: E402
 import std_srvs.srv  # noqa: E402
 from arena_mujoco_msgs.srv import DeletePrims, ResetWorld, SetLoopRates, Step  # noqa: E402
-from arena_people_msgs.msg import Pedestrians  # noqa: E402
+from arena_people_msgs.msg import PedestrianFrame  # noqa: E402
 from rclpy.executors import ExternalShutdownException  # noqa: E402
 
 import arena_mujoco.control  # noqa: F401, E402 (registers pre_compile + post_spawn + pump hooks at import time)
@@ -28,7 +28,7 @@ from arena_mujoco.scene import LoopRates, SceneStore, parse_capture_size  # noqa
 from arena_mujoco.services import services  # noqa: E402
 from arena_mujoco.services.Articulated import forget_articulated  # noqa: E402
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP  # noqa: E402
-from arena_mujoco.services.SpawnPedestrians import release_pedestrians, reset_env, update_pedestrians  # noqa: E402
+from arena_mujoco.services.SpawnPedestrians import frame_pedestrians, release_pedestrians, reset_env, update_pedestrians  # noqa: E402
 from arena_mujoco.services.SpawnUrdf import forget_robots  # noqa: E402
 from arena_mujoco.services.utils import SERVICE_QOS  # noqa: E402
 from arena_mujoco.viewport.surface import Viewport  # noqa: E402
@@ -131,7 +131,7 @@ class MujocoController(rclpy.node.Node):
         for service in services:
             service.create(self)
 
-        self._peds_sub = self.create_subscription(Pedestrians, '/mujoco/arena_peds', self._cb_peds, 10)
+        self._peds_sub = self.create_subscription(PedestrianFrame, '/mujoco/arena_peds', self._cb_peds, 10)
         self._clock_pub = self.create_publisher(rosgraph_msgs.msg.Clock, '/clock', 10)
         self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer)
         self._steps_per_tick = scene_store.rates.steps_per_tick
@@ -185,8 +185,8 @@ class MujocoController(rclpy.node.Node):
         response.sim_time = self._scene_store.time
         return response
 
-    def _cb_peds(self, msg: Pedestrians) -> None:
-        update_pedestrians(list(msg.pedestrians))
+    def _cb_peds(self, msg: PedestrianFrame) -> None:
+        update_pedestrians(frame_pedestrians(msg))
 
     def _cb_reset_world(
         self,

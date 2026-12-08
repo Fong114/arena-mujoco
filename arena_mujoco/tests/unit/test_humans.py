@@ -1,3 +1,4 @@
+import array
 import dataclasses
 import importlib
 import logging
@@ -13,7 +14,6 @@ from arena_people_msgs.srv import SpawnPedestrians
 from arena_assets.rig import Rig as BodyRig
 from arena_assets.rig import write_rig
 from arena_simulation_setup.testing import make_rig
-from geometry_msgs.msg import Quaternion
 
 from arena_mujoco import context
 from arena_mujoco.humans import Rig, SkinPart, Wire, _quaternions, _sole_pairs, _soles, actor_rig, clip_frames, joint_poses, quaternion_matrix, read_actor
@@ -512,7 +512,7 @@ def test_walking_pedestrian_plays_the_walk_clip_by_distance_and_stands_in_idle(s
 
 def _with_body(pedestrian: Pedestrian, **rotations: tuple[float, float, float, float]) -> Pedestrian:
     pedestrian.body.joints = list(rotations)
-    pedestrian.body.rotations = [Quaternion(x=x, y=y, z=z, w=w) for x, y, z, w in rotations.values()]
+    pedestrian.body.rotations = array.array('f', np.array(list(rotations.values()), dtype=np.float32).tobytes())
     return pedestrian
 
 
