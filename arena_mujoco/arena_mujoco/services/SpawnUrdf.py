@@ -350,6 +350,16 @@ def _armature_floor(joint: mujoco.MjsJoint) -> float:
     return min(_JOINT_ARMATURE, max(abs(low), abs(high)) / _MIN_JOINT_ACCELERATION)
 
 
+def _apply_drive_train(joint: mujoco.MjsJoint, drive: JointDrive | None) -> None:
+    """Give joint its drive's authored armature and friction loss, else at least the armature floor."""
+    if drive is not None and drive.armature is not None:
+        joint.armature = drive.armature
+    else:
+        joint.armature = max(joint.armature, _armature_floor(joint))
+    if drive is not None and drive.frictionloss is not None:
+        joint.frictionloss = drive.frictionloss
+
+
 def _pose_to_mujoco(
     pose: Pose,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
@@ -402,8 +412,9 @@ def _spawn_urdf_cb(
     robot_spec = mujoco.MjSpec.from_file(compat_path)
     _apply_mesh_parts(robot_spec)
 
+    drives = joint_drives(request.urdf_path)
     for joint in robot_spec.joints:
-        joint.armature = max(joint.armature, _armature_floor(joint))
+        _apply_drive_train(joint, drives.get(joint.name))
 
     joint_names = tuple(joint.name for joint in robot_spec.joints if joint.name)
     add_rollers(robot_spec, roller_wheels(ET.parse(request.urdf_path).getroot()))
@@ -443,7 +454,7 @@ def _spawn_urdf_cb(
         sensors=tuple(SensorSpec(name=item.name, type=item.type, topic=item.topic, frame=item.frame, sensor=item.sensor or None) for item in request.sensors),
         initial_positions=_initial_positions(request.urdf_path),
         mimics=_mimics(request.urdf_path),
-        drives=joint_drives(request.urdf_path),
+        drives=drives,
     )
 
     try:
