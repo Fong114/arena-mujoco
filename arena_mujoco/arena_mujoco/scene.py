@@ -156,6 +156,7 @@ class _EnvScene:
         self.mocap_names: dict[int, str] = {}
         self.bones: dict[int, list[str]] = {}
         self.bone_ids: dict[int, np.ndarray] = {}
+        self.settle_ids: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.mocap_free: list[int] = []
         self._mocap_next: int = 0
         self.model_edits: int = 0
@@ -309,13 +310,44 @@ def _apply_carry(scene: _EnvScene) -> None:
             model.body_quat[carry.body_id] = carry.quat
 
 
-def _subtree_geoms(model: mujoco.MjModel, root: int) -> np.ndarray:
-    """Ids of the geoms of body root and every body below it."""
+_JOINT_DOFS = {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3, int(mujoco.mjtJoint.mjJNT_SLIDE): 1, int(mujoco.mjtJoint.mjJNT_HINGE): 1}
+
+
+def _subtree(model: mujoco.MjModel, root: int) -> np.ndarray:
+    """Mask of body root and every body below it."""
     below = np.zeros(model.nbody, dtype=bool)
     below[root] = True
     for body_id in range(root + 1, model.nbody):
         below[body_id] = below[model.body_parentid[body_id]]
-    return np.flatnonzero(below[model.geom_bodyid])
+    return below
+
+
+def _settle_ids(model: mujoco.MjModel, root: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dofs of the joints of body root and below, and the qpos address and actuator of each one-dof joint there an affine actuator drives."""
+    below = _subtree(model, root)
+    dofs = [dof for joint_id in np.flatnonzero(below[model.jnt_bodyid]) for dof in range(int(model.jnt_dofadr[joint_id]), int(model.jnt_dofadr[joint_id]) + _JOINT_DOFS[int(model.jnt_type[joint_id])])]
+    qpos: list[int] = []
+    actuators: list[int] = []
+    affine = (model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT) & (model.actuator_biastype == mujoco.mjtBias.mjBIAS_AFFINE)
+    for actuator_id in np.flatnonzero(affine):
+        joint_id = int(model.actuator_trnid[actuator_id, 0])
+        if below[model.jnt_bodyid[joint_id]] and _JOINT_DOFS[int(model.jnt_type[joint_id])] == 1:
+            qpos.append(int(model.jnt_qposadr[joint_id]))
+            actuators.append(int(actuator_id))
+    return np.array(dofs, dtype=int), np.array(qpos, dtype=int), np.array(actuators, dtype=int)
+
+
+def _settle_subtree(model: mujoco.MjModel, data: mujoco.MjData, ids: tuple[np.ndarray, np.ndarray, np.ndarray]) -> None:
+    """Stop every joint of the subtree `ids` came from, each joint a position servo drives at its target."""
+    dofs, qpos, actuators = ids
+    data.qvel[dofs] = 0.0
+    servo = model.actuator_biasprm[actuators, 1] != 0.0
+    data.qpos[qpos[servo]] = data.ctrl[actuators[servo]]
+
+
+def _subtree_geoms(model: mujoco.MjModel, root: int) -> np.ndarray:
+    """Ids of the geoms of body root and every body below it."""
+    return np.flatnonzero(_subtree(model, root)[model.geom_bodyid])
 
 
 def _gap(model: mujoco.MjModel, data: mujoco.MjData, first: np.ndarray, second: np.ndarray, limit: float) -> float:
@@ -488,6 +520,7 @@ class SceneStore:
         scene.data = new_data
         scene.dirty = False
         scene.bone_ids.clear()
+        scene.settle_ids.clear()
         _resolve_drive(scene)
         _resolve_carry(scene)
         if rejected is not None:
@@ -556,6 +589,11 @@ class SceneStore:
             qadr = int(model.jnt_qposadr[jnt_adr])
             data.qpos[qadr : qadr + 3] = pos
             data.qpos[qadr + 3 : qadr + 7] = quat
+            ids = scene.settle_ids.get(body_id)
+            if ids is None:
+                ids = scene.settle_ids[body_id] = _settle_ids(model, body_id)
+            _settle_subtree(model, data, ids)
+            self._release_hold(scene, sanitize_id(name))
         else:
             model.body_pos[body_id] = pos
             model.body_quat[body_id] = quat
@@ -564,6 +602,27 @@ class SceneStore:
             body.pos = list(pos)
             body.quat = list(quat)
         return True
+
+    def hold_body(self, env_id: int, body: mujoco.MjsBody) -> None:
+        """Weld a free body added since the last compile to the world at its spawn pose until its first teleport."""
+        scene = self._require(env_id)
+        weld = scene.spec.add_equality()
+        weld.name = f'{body.name}_hold'
+        weld.type = mujoco.mjtEq.mjEQ_WELD
+        weld.objtype = mujoco.mjtObj.mjOBJ_BODY
+        weld.name1 = 'world'
+        weld.name2 = body.name
+        weld.data[0:3] = [0.0, 0.0, 0.0]
+
+    def _release_hold(self, scene: _EnvScene, name: str) -> None:
+        weld = scene.spec.equality(f'{name}_hold')
+        if weld is None or scene.model is None or scene.data is None:
+            return
+        weld.active = False
+        eq_id = mujoco.mj_name2id(scene.model, mujoco.mjtObj.mjOBJ_EQUALITY, weld.name)
+        if eq_id >= 0:
+            scene.model.eq_active0[eq_id] = False
+            scene.data.eq_active[eq_id] = False
 
     def set_body_velocity(self, env_id: int, name: str, velocity: tuple[float, float, float]) -> bool:
         """Drive a body added with a velocity at a new world-frame velocity, False for any other body."""

@@ -6,7 +6,7 @@ import logging
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import mujoco
 from arena_mujoco_msgs.srv import SpawnUrdf
@@ -457,6 +457,8 @@ def _spawn_urdf_cb(
         drives=drives,
     )
 
+    if request.localization:
+        store.hold_body(env_id, cast(mujoco.MjsBody, captured['root']))
     try:
         hooks.fire_pre_compile(env_id, captured['spec'], captured['root'], entry, list(joint_names))
     except ValueError as exc:
