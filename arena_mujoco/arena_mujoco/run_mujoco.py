@@ -121,6 +121,7 @@ class MujocoController(SceneNode):
         response: std_srvs.srv.Trigger.Response,
     ) -> std_srvs.srv.Trigger.Response:
         self._paused = True
+        self._publish_clock()
         response.success = True
         return response
 
