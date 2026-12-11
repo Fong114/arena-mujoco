@@ -158,7 +158,7 @@ Every structural change needs a fresh `MjModel`, and each compile also rebuilds 
 
 ### Walls, floors, ceilings
 
-All three use `add_box_body`. Walls are built from start/end points: length from XY distance, height from Z span, center and yaw-quaternion derived inline. Floors and ceilings are thin slabs (2 cm) centered on the supplied XY position. The ground plane lies at z = -3 m, below the stair and escalator wells, so level floors are what robots stand on.
+All three use `add_box_body`. Walls are built from start/end points: length from XY distance, height from Z span, center and yaw-quaternion derived inline. Floors and ceilings are thin slabs (2 cm) centered on the supplied XY position. A floor slab's top face sits at `floor.pos.z`. The ground plane lies at z = -3 m, below the stair and escalator wells, so level floors are what robots stand on.
 
 ### Materials (`arena_mujoco_msgs/Material`)
 
@@ -317,6 +317,7 @@ The server advertises the viewport contract `arena cam` drives on every sim, und
 - `test_lights.py`: default lighting kept or replaced, dome and sun, panels lighting only the half space they face, the room fill of a rig as an unattenuated lamp at its center, a large rig reduced to the slots without losing light, finer lamps near the eye, dead fixtures and levels, spot cones and moved lights, the model lights a viewer gets, rendered floor brightness against the fixture's illuminance, a spot pool on a wall box between its corners, the three light services, each lamp's glow following its own light and level across a recompile, a glowing shade rendering its light's color in the dark and black when off, the glow material a light names.
 - `test_grasp.py`: the nearest candidate within reach attached, nothing beyond it, a static and a free body following the hand through steps and turns, collision off while carried and back after, a detached body staying where the hand left it, the carry surviving a recompile, carried bodies and hands being deleted, detaching by hand prefix.
 - `test_render_only.py`: a pose packet placing a robot root and its link, with and without a free joint, and skipping bodies the scene does not hold.
+- `test_floors.py`: the top face of a floor slab at its level.
 - `test_odom.py`: the `map -> odom` transform per robot, identity until `SetMapOffset` translates it, and false for an unknown robot.
 - `test_humans.py`: actor SDF parsing, clip keys, bone poses per clip with the root advance removed, body poses setting bone world rotations through a `.rig` (a two-bone chain, a spread joint, unmapped bones holding the neutral stance, a driver bone, soles found through the `.rig`), the skin a spawned pedestrian wears as the renderer draws it, rays hitting the capsule under it, a wire body pose taking precedence over clips, a missing or jointless rig playing its clips, the walk clip advancing by distance and idle when standing, bones and skins leaving with their body.
 
