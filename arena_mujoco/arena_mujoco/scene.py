@@ -514,6 +514,20 @@ class SceneStore:
         quat: tuple[float, float, float, float],
     ) -> bool:
         """Teleport a body to pos + quat(wxyz), returns False if unknown."""
+        if not self.place_body(env_id, name, pos, quat):
+            return False
+        scene = self._require(env_id)
+        mujoco.mj_forward(scene.model, scene.data)
+        return True
+
+    def place_body(
+        self,
+        env_id: int,
+        name: str,
+        pos: tuple[float, float, float],
+        quat: tuple[float, float, float, float],
+    ) -> bool:
+        """Set the pose of a body in its parent without updating the kinematics, returns False if unknown."""
         scene = self._envs.get(env_id)
         if scene is None:
             return False
@@ -538,7 +552,6 @@ class SceneStore:
             body = scene.spec.body(sanitize_id(name))
             body.pos = list(pos)
             body.quat = list(quat)
-        mujoco.mj_forward(model, data)
         return True
 
     def set_body_velocity(self, env_id: int, name: str, velocity: tuple[float, float, float]) -> bool:
@@ -645,6 +658,10 @@ class SceneStore:
         names = [name for name, carry in scene.carried.items() if is_hand(carry.hand)]
         _release(scene, names)
         return names
+
+    def env_ids(self) -> list[int]:
+        """Ids of the envs that have a scene."""
+        return list(self._envs)
 
     def get_clock_time(self, env_id: int) -> float:
         """Store clock, shared by every env, stamps /clock and sensors."""

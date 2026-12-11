@@ -155,6 +155,11 @@ def get_robot(env_id: int, name: str) -> RobotEntry | None:
     return _robots.get((env_id, name))
 
 
+def robot_body(name: str) -> str | None:
+    """Root body id of the robot spawned under name in any env, None without one."""
+    return next((entry.prim_name for (_, robot), entry in _robots.items() if robot == name), None)
+
+
 def frame_body(env_id: int, frame: str) -> str | None:
     """Body id of the robot link a TF frame id names, None when no robot of env_id owns the frame."""
     for (robot_env, _), entry in _robots.items():
@@ -484,4 +489,4 @@ spawn_urdf_service = Service(
     callback=_spawn_urdf_cb,
 )
 
-__all__ = ['frame_body', 'get_robot', 'spawn_urdf_service']
+__all__ = ['frame_body', 'get_robot', 'robot_body', 'spawn_urdf_service']

@@ -43,7 +43,7 @@ def _gpu_renderer(headless: bool) -> str:
 
 def _server(context: launch.LaunchContext) -> list[launch.Action]:
     headless = LaunchConfiguration('headless').perform(context)
-    gpu = _gpu_renderer(headless.lower() == 'true')
+    gpu = _gpu_renderer('true' in (headless.lower(), LaunchConfiguration('render_only').perform(context).lower()))
     resolution = LaunchConfiguration('viewport.resolution').perform(context)
     return [
         *([LogInfo(msg=f'display renders GL in software, the viewer goes through VirtualGL on {gpu}')] if gpu else []),
@@ -55,6 +55,8 @@ def _server(context: launch.LaunchContext) -> list[launch.Action]:
                 LaunchConfiguration('log_level'),
                 '--headless',
                 headless,
+                '--render_only',
+                LaunchConfiguration('render_only'),
                 *(['--viewport.resolution', resolution] if resolution else []),
             ],
             output='screen',
@@ -77,6 +79,12 @@ def generate_launch_description():
         name='headless',
         default_value='False',
         description='Run the MuJoCo server without its viewer window.',
+    )
+
+    LaunchArgument(
+        name='render_only',
+        default_value='false',
+        description='Draw the cameras from the pose packets of another simulator: no physics, clock or viewer.',
     )
 
     LaunchArgument(

@@ -12,11 +12,9 @@ os.environ.setdefault('MUJOCO_GL', 'egl')
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 import rclpy  # noqa: E402
-import rclpy.node  # noqa: E402
 import rosgraph_msgs.msg  # noqa: E402
 import std_srvs.srv  # noqa: E402
-from arena_mujoco_msgs.srv import DeletePrims, ResetWorld, SetLoopRates, Step  # noqa: E402
-from arena_people_msgs.msg import PedestrianFrame  # noqa: E402
+from arena_mujoco_msgs.srv import SetLoopRates, Step  # noqa: E402
 from rclpy.executors import ExternalShutdownException  # noqa: E402
 
 import arena_mujoco.control  # noqa: F401, E402 (registers pre_compile + post_spawn + pump hooks at import time)
@@ -24,12 +22,10 @@ import arena_mujoco.odom  # noqa: F401, E402 (registers post_spawn + pump hooks 
 import arena_mujoco.sensors  # noqa: E402
 from arena_mujoco import context, hooks  # noqa: E402
 from arena_mujoco.lights import lighting  # noqa: E402
+from arena_mujoco.render_only import RenderController
 from arena_mujoco.scene import LoopRates, SceneStore, parse_capture_size  # noqa: E402
-from arena_mujoco.services import services  # noqa: E402
-from arena_mujoco.services.Articulated import forget_articulated  # noqa: E402
+from arena_mujoco.scene_node import SceneNode
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP  # noqa: E402
-from arena_mujoco.services.SpawnPedestrians import frame_pedestrians, release_pedestrians, reset_env, update_pedestrians  # noqa: E402
-from arena_mujoco.services.SpawnUrdf import forget_robots  # noqa: E402
 from arena_mujoco.services.utils import SERVICE_QOS  # noqa: E402
 from arena_mujoco.viewport.surface import Viewport  # noqa: E402
 
@@ -72,13 +68,12 @@ def _arg_str(name: str, default: str) -> str:
     return default
 
 
-class MujocoController(rclpy.node.Node):
+class MujocoController(SceneNode):
     """ROS 2 node that exposes MuJoCo simulation control services."""
 
     def __init__(self, scene_store: SceneStore, headless: bool = False) -> None:
-        super().__init__(node_name='mujoco')
+        super().__init__(scene_store)
 
-        self._scene_store = scene_store
         self._paused = False
         self._headless = headless or _mj_viewer is None
         self._viewer = None
@@ -115,23 +110,6 @@ class MujocoController(rclpy.node.Node):
             self._cb_set_loop_rates,
             qos_profile=SERVICE_QOS,
         )
-        self.__reset_world_srv = self.create_service(
-            ResetWorld,
-            'mujoco/ResetWorld',
-            self._cb_reset_world,
-            qos_profile=SERVICE_QOS,
-        )
-        self.__delete_prims_srv = self.create_service(
-            DeletePrims,
-            'mujoco/DeletePrims',
-            self._cb_delete_prims,
-            qos_profile=SERVICE_QOS,
-        )
-
-        for service in services:
-            service.create(self)
-
-        self._peds_sub = self.create_subscription(PedestrianFrame, '/mujoco/arena_peds', self._cb_peds, 10)
         self._clock_pub = self.create_publisher(rosgraph_msgs.msg.Clock, '/clock', 10)
         self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer)
         self._steps_per_tick = scene_store.rates.steps_per_tick
@@ -183,47 +161,6 @@ class MujocoController(rclpy.node.Node):
         self._advance(int(request.n))
         response.success = True
         response.sim_time = self._scene_store.time
-        return response
-
-    def _cb_peds(self, msg: PedestrianFrame) -> None:
-        update_pedestrians(frame_pedestrians(msg))
-
-    def _cb_reset_world(
-        self,
-        request: ResetWorld.Request,
-        response: ResetWorld.Response,
-    ) -> ResetWorld.Response:
-        env_id = int(request.env_id)
-        self._scene_store.ensure_env(env_id)
-        forget_robots(env_id, '')
-        forget_articulated(env_id, '/')
-        self._scene_store.detach_under(env_id, '')
-        self._scene_store.remove_by_prefix(env_id, '')
-        reset_env(env_id)
-        lighting(env_id).clear()
-        self._scene_store.recompile(env_id)
-        response.ret = True
-        return response
-
-    def _cb_delete_prims(
-        self,
-        request: DeletePrims.Request,
-        response: DeletePrims.Response,
-    ) -> DeletePrims.Response:
-        env_id = int(request.env_id)
-        self._scene_store.ensure_env(env_id)
-        ret: list[bool] = []
-        for name in request.names:
-            forget_robots(env_id, name)
-            forget_articulated(env_id, name)
-            if name.rstrip('/') == f'env_{env_id}':
-                lighting(env_id).clear()
-            if name.endswith('/'):
-                release_pedestrians(name)
-                ret.append(self._scene_store.remove_by_prefix(env_id, name[:-1]) > 0)
-            else:
-                ret.append(self._scene_store.remove(env_id, name))
-        response.ret = ret
         return response
 
     def _tick(self) -> None:
@@ -362,7 +299,12 @@ def main(args: list[str] | None = None) -> None:
     context.set_scene_store(scene_store)
 
     rclpy.init(args=[])
-    controller = MujocoController(scene_store, headless=headless)
+    controller: SceneNode
+    if _arg_bool('--render_only', False):
+        hooks.clear()
+        controller = RenderController(scene_store)
+    else:
+        controller = MujocoController(scene_store, headless=headless)
     hooks.set_node(controller)
     arena_mujoco.sensors.install_sensor_hooks()
 

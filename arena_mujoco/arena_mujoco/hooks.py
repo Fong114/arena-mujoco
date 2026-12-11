@@ -58,6 +58,12 @@ def register_pump(fn: Pump) -> None:
     _pumps.append(fn)
 
 
+def clear() -> None:
+    """Drop every registered hook and pump."""
+    for registered in (_pre_compile, _post_spawn, _despawn, _pumps):
+        registered.clear()
+
+
 def fire_pre_compile(
     env_id: int,
     spec: mujoco.MjSpec,
@@ -94,6 +100,7 @@ def run_pumps() -> None:
 
 
 __all__ = [
+    'clear',
     'fire_despawn',
     'fire_post_spawn',
     'fire_pre_compile',
