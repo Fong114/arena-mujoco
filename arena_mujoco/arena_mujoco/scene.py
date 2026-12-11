@@ -349,17 +349,28 @@ class SceneStore:
         self.capture_size = capture_size
         self.rates = rates or LoopRates()
         self._envs: dict[int, _EnvScene] = {}
-        self.time = 0.0
+        self._time_base = 0.0
+        self._ticks = 0
         self._pool = ThreadPoolExecutor(max_workers=_STEP_WORKERS, thread_name_prefix='mj_step')
 
     def set_rates(self, rates: LoopRates) -> None:
         """Apply rates to every env, existing models included, raising ValueError for an inconsistent set."""
         rates.validate()
+        self._time_base, self._ticks = self.time, 0
         self.rates = rates
         for scene in self._envs.values():
             scene.spec.option.timestep = rates.physics
             if scene.model is not None:
                 scene.model.opt.timestep = rates.physics
+
+    @property
+    def time(self) -> float:
+        """Shared sim clock in seconds, whole physics steps past the last rebase."""
+        return self._time_base + self._ticks * self.rates.physics
+
+    @time.setter
+    def time(self, value: float) -> None:
+        self._time_base, self._ticks = value, 0
 
     def ensure_env(self, env_id: int) -> None:
         """Create and compile an empty scene for env_id if it does not exist yet."""
@@ -706,7 +717,7 @@ class SceneStore:
 
     def step(self, n: int = 1) -> None:
         """Advance every env n physics steps, envs in parallel (mj_step releases the GIL)."""
-        self.time += n * self.rates.physics
+        self._ticks += n
         scenes = [scene for scene in self._envs.values() if scene.model is not None and scene.data is not None]
         if len(scenes) == 1:
             _step_scene(scenes[0], n)

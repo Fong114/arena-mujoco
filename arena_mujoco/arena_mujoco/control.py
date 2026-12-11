@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-import builtin_interfaces.msg
 import mujoco
 import sensor_msgs.msg
 
@@ -13,6 +12,7 @@ from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.drives import JointDrive
 from arena_mujoco.scene import sanitize_id
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     import rclpy.publisher
@@ -145,7 +145,7 @@ class _Robot:
         joint_names: tuple[str, ...],
     ) -> sensor_msgs.msg.JointState:
         msg = sensor_msgs.msg.JointState()
-        msg.header.stamp = _make_stamp(sim_time)
+        msg.header.stamp = make_stamp(sim_time)
         names: list[str] = []
         positions: list[float] = []
         velocities: list[float] = []
@@ -383,14 +383,6 @@ def _pump() -> None:
     store = get_scene_store()
     for robot in _robots.values():
         robot.apply_and_publish(store.get_clock_time(robot.env_id))
-
-
-def _make_stamp(sim_time: float) -> builtin_interfaces.msg.Time:
-    """Build a ROS time stamp from the per-env sim clock, matching the odom subsystem."""
-    stamp = builtin_interfaces.msg.Time()
-    stamp.sec = int(sim_time)
-    stamp.nanosec = int(round((sim_time - int(sim_time)) * 1e9))
-    return stamp
 
 
 def _namespace(robot_entry: RobotEntry) -> str:

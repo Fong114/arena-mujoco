@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, ClassVar
 import attrs
 import mujoco
 import numpy as np
-from builtin_interfaces.msg import Time
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
@@ -26,12 +25,6 @@ if TYPE_CHECKING:
 _DEFAULT_RATE_HZ = 30.0
 
 _RATE_SLACK_S = 1e-6
-
-
-def make_stamp(sim_time: float) -> Time:
-    """Sim time in seconds as a message stamp."""
-    sec = int(sim_time)
-    return Time(sec=sec, nanosec=int(round((sim_time - sec) * 1e9)))
 
 
 def backing_sensor(robot: RobotEntry, spec: SensorSpec) -> UrdfSensor | None:

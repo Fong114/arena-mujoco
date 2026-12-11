@@ -16,7 +16,8 @@ import std_msgs.msg
 from sensor_msgs_py import point_cloud2
 
 from arena_mujoco.context import get_scene_store
-from arena_mujoco.sensors.core import SensorPublisher, make_stamp, register_sensor, sensor_pose
+from arena_mujoco.sensors.core import SensorPublisher, register_sensor, sensor_pose
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

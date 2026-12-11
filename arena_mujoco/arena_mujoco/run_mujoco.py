@@ -27,6 +27,7 @@ from arena_mujoco.scene import LoopRates, SceneStore, parse_capture_size  # noqa
 from arena_mujoco.scene_node import SceneNode
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP  # noqa: E402
 from arena_mujoco.services.utils import SERVICE_QOS  # noqa: E402
+from arena_mujoco.stamp import make_stamp
 from arena_mujoco.viewport.surface import Viewport  # noqa: E402
 
 try:
@@ -185,11 +186,7 @@ class MujocoController(SceneNode):
         self._viewport.release()
 
     def _publish_clock(self) -> None:
-        sim_time = self._scene_store.time
-        msg = rosgraph_msgs.msg.Clock()
-        msg.clock.sec = int(sim_time)
-        msg.clock.nanosec = int(round((sim_time - int(sim_time)) * 1e9))
-        self._clock_pub.publish(msg)
+        self._clock_pub.publish(rosgraph_msgs.msg.Clock(clock=make_stamp(self._scene_store.time)))
 
     def _update_viewer(self) -> None:
         """Hand env 0's state to the native passive viewer at most every _VIEWER_PERIOD_S wall seconds, skipping while it still draws the last one."""

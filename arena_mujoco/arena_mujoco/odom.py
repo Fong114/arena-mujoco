@@ -8,14 +8,15 @@ from typing import TYPE_CHECKING
 import geometry_msgs.msg
 import nav_msgs.msg
 import tf2_ros
-from builtin_interfaces.msg import Time
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     import mujoco
     import rclpy.publisher
+    from builtin_interfaces.msg import Time
 
     from arena_mujoco.services.SpawnUrdf import RobotEntry
 
@@ -35,13 +36,6 @@ class _RobotOdom:
 
 _entries: list[_RobotOdom] = []
 _broadcaster: tf2_ros.TransformBroadcaster | None = None
-
-
-def _make_stamp(sim_time: float) -> Time:
-    t = Time()
-    t.sec = int(sim_time)
-    t.nanosec = int(round((sim_time - int(sim_time)) * 1e9))
-    return t
 
 
 def _post_spawn(
@@ -144,7 +138,7 @@ def _pump() -> None:
             continue
         (px, py, pz), (qw, qx, qy, qz) = pose
 
-        stamp = _make_stamp(sim_time)
+        stamp = make_stamp(sim_time)
         child_frame = f'{entry.tf_prefix}{entry.base_frame}'
 
         tf_msg = geometry_msgs.msg.TransformStamped()

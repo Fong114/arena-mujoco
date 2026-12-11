@@ -14,7 +14,8 @@ from std_msgs.msg import Header
 
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.lights import lighting
-from arena_mujoco.sensors.core import SensorPublisher, get_renderer, make_stamp, register_sensor, sensor_pose
+from arena_mujoco.sensors.core import SensorPublisher, get_renderer, register_sensor, sensor_pose
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     import rclpy.node
