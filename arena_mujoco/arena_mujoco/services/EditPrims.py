@@ -31,7 +31,8 @@ def _edit_prims_cb(
                 pose.orientation.y,
                 pose.orientation.z,
             )
-            control.command_initial_positions(env_id, prim.name)
+            if request.stand:
+                control.command_initial_positions(env_id, prim.name)
             ok = store.set_body_pose(env_id, prim.name, pos, quat)
 
         if request.scale:
