@@ -142,6 +142,7 @@ class RobotEntry:
     command_interfaces: dict[str, tuple[str, ...]]
     urdf_sensors: dict[str, UrdfSensor]
     sensors: tuple[SensorSpec, ...]
+    tf_topic: str = '/tf'
     initial_positions: dict[str, float] = field(default_factory=dict)
     mimics: dict[str, tuple[str, float, float]] = field(default_factory=dict)
     drives: dict[str, JointDrive] = field(default_factory=dict)
@@ -449,6 +450,7 @@ def _spawn_urdf_cb(
         joint_states_topic=request.joint_states_topic,
         cmd_vel_topic=request.cmd_vel_topic,
         odom_topic=request.odom_topic,
+        tf_topic=request.tf_topic or '/tf',
         command_interfaces=command_interfaces,
         urdf_sensors=sensors,
         sensors=tuple(SensorSpec(name=item.name, type=item.type, topic=item.topic, frame=item.frame, sensor=item.sensor or None) for item in request.sensors),
