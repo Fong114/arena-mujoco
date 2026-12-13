@@ -181,13 +181,13 @@ class MujocoController(SceneNode):
         self._update_viewer()
 
     def _advance(self, n: int) -> None:
-        """Step every env n physics steps, draining the pumps before publishing /clock for each tick."""
+        """Step every env n physics steps, draining the pumps after each tick."""
         while n > 0:
             chunk = min(n, self._steps_per_tick)
             self._scene_store.step(chunk)
             hooks.run_pumps()
-            self._publish_clock()
             n -= chunk
+            self._publish_clock()
         self._viewport.release()
 
     def _publish_clock(self) -> None:
