@@ -11,6 +11,7 @@ import numpy as np
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
+from arena_mujoco.sensors.rays import cast_fans
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     import rclpy.publisher
     from arena_robots.Sensor import SensorSpec
 
+    from arena_mujoco.sensors.rays import RayFan
     from arena_mujoco.services.SpawnUrdf import RobotEntry, UrdfSensor
 
 
@@ -90,6 +92,11 @@ class SensorPublisher(abc.ABC):
     @abc.abstractmethod
     def publish(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         """Read the sensor's MuJoCo data and publish the ROS message for one tick."""
+
+    def ray_fan(self, model: mujoco.MjModel, data: mujoco.MjData) -> RayFan | None:
+        """Rays to cast with every other due sensor's before publish, None for a sensor that casts none."""
+        del model, data
+        return None
 
     @property
     def rate_hz(self) -> float:
@@ -252,6 +259,7 @@ def publish_due(early: float = 0.0, envs: Collection[int] | None = None) -> None
     global _ticks
     render_due = _ticks % store.rates.ticks_per_render == 0
     _ticks += 1
+    due_now: list[tuple[SensorPublisher, mujoco.MjModel, mujoco.MjData]] = []
     for (env_id, _tf_prefix), publishers in _active.items():
         if envs is not None and env_id not in envs:
             continue
@@ -270,7 +278,10 @@ def publish_due(early: float = 0.0, envs: Collection[int] | None = None) -> None
             if pub._bound_model is not model:
                 pub.rebind()
                 pub._bound_model = model
-            pub.publish(model, data)
+            due_now.append((pub, model, data))
+    cast_fans([fan for pub, model, data in due_now if (fan := pub.ray_fan(model, data)) is not None])
+    for pub, model, data in due_now:
+        pub.publish(model, data)
 
 
 _next_due: dict[int, float] = {}

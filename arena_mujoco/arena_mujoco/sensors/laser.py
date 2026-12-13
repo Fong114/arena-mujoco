@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import abc
 import math
-import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -17,6 +15,7 @@ from sensor_msgs_py import point_cloud2
 
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.sensors.core import SensorPublisher, register_sensor, sensor_pose
+from arena_mujoco.sensors.rays import CAST_WORKERS, MIN_RAYS_PER_WORKER, RayFan, cast_fans
 from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
@@ -30,13 +29,6 @@ if TYPE_CHECKING:
 _DEFAULT_RANGE_MIN = 0.05
 _DEFAULT_RANGE_MAX = 10.0
 _DEFAULT_RATE_HZ = 10.0
-
-_SELF_GROUP = 5
-_RAY_GROUPS = np.array([1, 1, 0, 0, 1, 0], dtype=np.uint8)
-
-_CAST_WORKERS = min(8, os.cpu_count() or 1)
-_MIN_RAYS_PER_WORKER = 512
-_cast_pool = ThreadPoolExecutor(max_workers=_CAST_WORKERS, thread_name_prefix='mj_ray')
 
 
 @dataclass(frozen=True)
@@ -115,20 +107,8 @@ def own_geoms(model: mujoco.MjModel, site_id: int) -> np.ndarray:
 
 def worker_datas(model: mujoco.MjModel, rays: int) -> list[mujoco.MjData]:
     """One MjData per thread worth using for a fan of that many rays, none for a small fan."""
-    count = min(_CAST_WORKERS, rays // _MIN_RAYS_PER_WORKER)
+    count = min(CAST_WORKERS, rays // MIN_RAYS_PER_WORKER)
     return [mujoco.MjData(model) for _ in range(count)] if count > 1 else []
-
-
-def _cast(model: mujoco.MjModel, data: mujoco.MjData, origin: np.ndarray, rays: np.ndarray, cutoff: float) -> np.ndarray:
-    dist = np.empty(len(rays), dtype=np.float64)
-    geomid = np.empty(len(rays), dtype=np.int32)
-    mujoco.mj_multiRay(model, data, origin, rays.ravel(), _RAY_GROUPS, 1, -1, geomid, dist, None, len(rays), cutoff)
-    return dist
-
-
-def _cast_on(model: mujoco.MjModel, data: mujoco.MjData, worker: mujoco.MjData, origin: np.ndarray, rays: np.ndarray, cutoff: float) -> np.ndarray:
-    mujoco.mj_copyData(worker, model, data)
-    return _cast(model, worker, origin, rays, cutoff)
 
 
 def cast_rays(
@@ -142,24 +122,10 @@ def cast_rays(
     workers: Sequence[mujoco.MjData] = (),
 ) -> np.ndarray:
     """Range per sensor-frame ray from the site, the hidden geoms unseen: +inf without a hit in range_max, -inf below range_min, cast on one thread per worker."""
-    origin = np.array(data.site_xpos[site_id], dtype=np.float64)
-    xmat = np.array(data.site_xmat[site_id], dtype=np.float64).reshape(3, 3)
-    world_rays = rays @ xmat.T
-    groups = model.geom_group[hidden].copy()
-    model.geom_group[hidden] = _SELF_GROUP
-    if len(workers) > 1:
-        dist = np.empty(len(rays), dtype=np.float64)
-        chunks = [np.ascontiguousarray(world_rays[start :: len(workers)]) for start in range(len(workers))]
-        parts = _cast_pool.map(lambda worker, chunk: _cast_on(model, data, worker, origin, chunk, range_max), workers, chunks)
-        for start, part in enumerate(parts):
-            dist[start :: len(workers)] = part
-    else:
-        dist = _cast(model, data, origin, np.ascontiguousarray(world_rays), range_max)
-    model.geom_group[hidden] = groups
-    ranges = dist.astype(np.float32)
-    ranges[(dist < 0.0) | (dist > range_max)] = np.inf
-    ranges[(dist >= 0.0) & (dist < range_min)] = -np.inf
-    return ranges
+    fan = RayFan(model, data, site_id, rays, hidden, range_min, range_max, workers)
+    cast_fans([fan])
+    assert fan.ranges is not None
+    return fan.ranges
 
 
 class _LidarPublisher(SensorPublisher):
@@ -184,6 +150,8 @@ class _LidarPublisher(SensorPublisher):
         self._site_id: int = -1
         self._own_geoms: np.ndarray | None = None
         self._workers: list[mujoco.MjData] = []
+        self._fan: RayFan | None = None
+        self._fan_time = 0.0
 
     @abc.abstractmethod
     def _elevations(self) -> tuple[float, ...]:
@@ -193,6 +161,7 @@ class _LidarPublisher(SensorPublisher):
         self._site_id = -1
         self._own_geoms = None
         self._workers = []
+        self._fan = None
 
     @classmethod
     def add_model_elements(
@@ -212,8 +181,8 @@ class _LidarPublisher(SensorPublisher):
     def rate_hz(self) -> float:
         return self.geometry.rate_hz
 
-    def _cast(self, model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray | None:
-        """Range per ray of this publisher, None before the site exists."""
+    def ray_fan(self, model: mujoco.MjModel, data: mujoco.MjData) -> RayFan | None:
+        """Rays this publisher casts at the current sim time, None before the site exists, kept for that time's publish."""
         if self._site_id < 0:
             self._site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, self._site_name)
             if self._site_id < 0:
@@ -221,7 +190,20 @@ class _LidarPublisher(SensorPublisher):
         if self._own_geoms is None:
             self._own_geoms = own_geoms(model, self._site_id)
             self._workers = worker_datas(model, len(self._rays))
-        return cast_rays(model, data, self._site_id, self._rays, self._own_geoms, self.geometry.range_min, self.geometry.range_max, self._workers)
+        self._fan = RayFan(model, data, self._site_id, self._rays, self._own_geoms, self.geometry.range_min, self.geometry.range_max, self._workers)
+        self._fan_time = get_scene_store().time
+        return self._fan
+
+    def _cast(self, model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray | None:
+        """Range per ray of this publisher, None before the site exists."""
+        fan, self._fan = self._fan, None
+        if fan is None or fan.ranges is None or fan.data is not data or self._fan_time != get_scene_store().time:
+            fan = self.ray_fan(model, data)
+            self._fan = None
+            if fan is None:
+                return None
+            cast_fans([fan])
+        return fan.ranges
 
     def _header(self) -> std_msgs.msg.Header:
         return std_msgs.msg.Header(stamp=make_stamp(get_scene_store().time), frame_id=self.frame_id)
@@ -263,6 +245,11 @@ class PointCloudPublisher(_LidarPublisher):
 
     def _elevations(self) -> tuple[float, ...]:
         return self.geometry.elevations
+
+    def ray_fan(self, model: mujoco.MjModel, data: mujoco.MjData) -> RayFan | None:
+        if self._pub.get_subscription_count() == 0:
+            return None
+        return super().ray_fan(model, data)
 
     def publish(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         if self._pub.get_subscription_count() == 0:
