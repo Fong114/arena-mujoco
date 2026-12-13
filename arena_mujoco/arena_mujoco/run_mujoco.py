@@ -15,6 +15,7 @@ import rclpy  # noqa: E402
 import rosgraph_msgs.msg  # noqa: E402
 import std_srvs.srv  # noqa: E402
 from arena_mujoco_msgs.srv import SetLoopRates, Step  # noqa: E402
+from arena_rclpy_mixins.step_socket import OnExecutor, enabled, serve, socket_path
 from rclpy.executors import ExternalShutdownException  # noqa: E402
 
 import arena_mujoco.control  # noqa: F401, E402 (registers pre_compile + post_spawn + pump hooks at import time)
@@ -115,6 +116,7 @@ class MujocoController(SceneNode):
         self._viewport = Viewport(self, scene_store, _VIEWER_ENV, lambda: self._viewer)
         self._steps_per_tick = scene_store.rates.steps_per_tick
         self._timer = self.create_timer(scene_store.rates.ros, self._tick)
+        self._step_socket = serve(socket_path(), OnExecutor(self, self._step_n), self.get_logger().error) if enabled() else None
 
     def _cb_pause(
         self,
@@ -159,11 +161,14 @@ class MujocoController(SceneNode):
         request: Step.Request,
         response: Step.Response,
     ) -> Step.Response:
-        self._scene_store.compile_dirty()
-        self._advance(int(request.n))
+        response.sim_time = self._step_n(int(request.n))
         response.success = True
-        response.sim_time = self._scene_store.time
         return response
+
+    def _step_n(self, n: int) -> float:
+        self._scene_store.compile_dirty()
+        self._advance(n)
+        return self._scene_store.time
 
     def _tick(self) -> None:
         self._scene_store.compile_dirty()
@@ -282,6 +287,8 @@ class MujocoController(SceneNode):
         self._viewer_view = None
 
     def destroy_node(self) -> None:
+        if self._step_socket is not None:
+            self._step_socket.close()
         self._close_viewer()
         super().destroy_node()
 
