@@ -68,7 +68,7 @@ def contacts_message(model: mujoco.MjModel, data: mujoco.MjData, body_id: int, h
         contact.depths.append(float(-data.contact.dist[index]))
         local_wrench = np.zeros(6)
         mujoco.mj_contactForce(model, data, index, local_wrench)
-        world_wrench = frame.T @ local_wrench[:3]  # MuJoCo reports the wrench in the contact frame.
+        world_wrench = frame.T @ local_wrench[:3]
         world_torque = frame.T @ local_wrench[3:]
         body1_id = int(model.geom_bodyid[own])
         body2_id = int(model.geom_bodyid[other])
