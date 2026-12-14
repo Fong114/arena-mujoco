@@ -8,30 +8,25 @@ from typing import TYPE_CHECKING, ClassVar
 import attrs
 import mujoco
 import numpy as np
-from builtin_interfaces.msg import Time
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
+from arena_mujoco.sensors.rays import cast_fans
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     import rclpy.node
     import rclpy.publisher
     from arena_robots.Sensor import SensorSpec
 
+    from arena_mujoco.sensors.rays import RayFan
     from arena_mujoco.services.SpawnUrdf import RobotEntry, UrdfSensor
 
 
 _DEFAULT_RATE_HZ = 30.0
 
 _RATE_SLACK_S = 1e-6
-
-
-def make_stamp(sim_time: float) -> Time:
-    """Sim time in seconds as a message stamp."""
-    sec = int(sim_time)
-    return Time(sec=sec, nanosec=int(round((sim_time - sec) * 1e9)))
 
 
 def backing_sensor(robot: RobotEntry, spec: SensorSpec) -> UrdfSensor | None:
@@ -97,6 +92,11 @@ class SensorPublisher(abc.ABC):
     @abc.abstractmethod
     def publish(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         """Read the sensor's MuJoCo data and publish the ROS message for one tick."""
+
+    def ray_fan(self, model: mujoco.MjModel, data: mujoco.MjData) -> RayFan | None:
+        """Rays to cast with every other due sensor's before publish, None for a sensor that casts none."""
+        del model, data
+        return None
 
     @property
     def rate_hz(self) -> float:
@@ -247,14 +247,22 @@ def _sensor_despawn(env_id: int, robot_entry: RobotEntry) -> None:
         pub.destroy()
 
 
-def _sensor_pump() -> None:
-    """pump: publish every active sensor whose rate window has elapsed."""
+def active_publishers() -> list[SensorPublisher]:
+    """Publishers of every live robot."""
+    return [publisher for publishers in _active.values() for publisher in publishers]
+
+
+def publish_due(early: float = 0.0, envs: Collection[int] | None = None) -> None:
+    """Publish every active sensor of `envs` (all if None) whose rate window has elapsed, up to `early` of its period ahead."""
     store = get_scene_store()
     now = store.time
     global _ticks
     render_due = _ticks % store.rates.ticks_per_render == 0
     _ticks += 1
+    due_now: list[tuple[SensorPublisher, mujoco.MjModel, mujoco.MjData]] = []
     for (env_id, _tf_prefix), publishers in _active.items():
+        if envs is not None and env_id not in envs:
+            continue
         model = store.get_model(env_id)
         data = store.get_data(env_id)
         if model is None or data is None:
@@ -263,14 +271,17 @@ def _sensor_pump() -> None:
             if pub.camera and not render_due:
                 continue
             due = _next_due.get(id(pub), 0.0)
-            if now < due - _RATE_SLACK_S:
-                continue
             period = 1.0 / pub.rate_hz
+            if now < due - max(_RATE_SLACK_S, early * period):
+                continue
             _next_due[id(pub)] = due + period if due + period > now - period else now + period
             if pub._bound_model is not model:
                 pub.rebind()
                 pub._bound_model = model
-            pub.publish(model, data)
+            due_now.append((pub, model, data))
+    cast_fans([fan for pub, model, data in due_now if (fan := pub.ray_fan(model, data)) is not None])
+    for pub, model, data in due_now:
+        pub.publish(model, data)
 
 
 _next_due: dict[int, float] = {}
@@ -288,5 +299,5 @@ def install_sensor_hooks() -> None:
     hooks.register_pre_compile(_sensor_pre_compile)
     hooks.register_post_spawn(_sensor_post_spawn)
     hooks.register_despawn(_sensor_despawn)
-    hooks.register_pump(_sensor_pump)
+    hooks.register_pump(publish_due)
     _installed = True

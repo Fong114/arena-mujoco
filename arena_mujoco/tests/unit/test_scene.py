@@ -324,3 +324,36 @@ def test_set_rates_rejects_inconsistent_periods_and_changes_nothing(store: Scene
         store.set_rates(rates)
     assert store.rates == LoopRates()
     assert store.get_model(0).opt.timestep == pytest.approx(0.002)
+
+
+def _servo_arm(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+    base = spec.worldbody.add_body(name='arm', pos=[0.0, 0.0, 5.0])
+    base.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.1, 0.1, 0.1])
+    base.add_freejoint().name = 'arm_free'
+    link = base.add_body(name='arm_link', pos=[0.0, 0.0, 0.3])
+    link.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.05, 0.1])
+    link.add_joint(name='elbow', type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0.0, 1.0, 0.0])
+    servo = spec.add_actuator(name='elbow_pos', trntype=mujoco.mjtTrn.mjTRN_JOINT, target='elbow', gaintype=mujoco.mjtGain.mjGAIN_FIXED, biastype=mujoco.mjtBias.mjBIAS_AFFINE)
+    servo.gainprm = [100.0, *([0.0] * 9)]
+    servo.biasprm = [0.0, -100.0, -10.0, *([0.0] * 7)]
+    return base
+
+
+def test_a_teleport_follows_servo_gains_switched_since_the_last_teleport(store: SceneStore):
+    store.add_body(0, _servo_arm)
+    store.recompile(0)
+    model, data = store.get_model(0), store.get_data(0)
+    servo = model.actuator('elbow_pos').id
+    elbow = int(model.joint('elbow').qposadr[0])
+    data.ctrl[servo] = 0.4
+    assert store.set_body_pose(0, 'arm', (0.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    assert data.qpos[elbow] == pytest.approx(0.4)
+    model.actuator_gainprm[servo, 0] = 0.0
+    model.actuator_biasprm[servo, 1:3] = 0.0
+    data.qpos[elbow] = -0.2
+    assert store.set_body_pose(0, 'arm', (1.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    assert data.qpos[elbow] == pytest.approx(-0.2)
+    model.actuator_gainprm[servo, 0] = 100.0
+    model.actuator_biasprm[servo, 1:3] = (-100.0, -10.0)
+    assert store.set_body_pose(0, 'arm', (2.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    assert data.qpos[elbow] == pytest.approx(0.4)

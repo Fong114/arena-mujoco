@@ -9,6 +9,7 @@ geometry_msgs/Pose pose
 string cmd_vel_topic
 string joint_states_topic
 string odom_topic
+string tf_topic
 bool localization true
 arena_mujoco_msgs/Sensor[] sensors
 ---

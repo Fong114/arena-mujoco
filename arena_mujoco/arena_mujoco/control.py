@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-import builtin_interfaces.msg
 import mujoco
 import sensor_msgs.msg
 
@@ -13,6 +12,7 @@ from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.drives import JointDrive
 from arena_mujoco.scene import sanitize_id
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     import rclpy.publisher
@@ -49,6 +49,7 @@ class _Robot:
         self.pub: rclpy.publisher.Publisher | None = None
         self.mimics: tuple[str, ...] = ()
         self.mimic_pub: rclpy.publisher.Publisher | None = None
+        self.initial_positions: dict[str, float] = {}
         self.sub_vel: rclpy.subscription.Subscription | None = None
         self.sub_pos: rclpy.subscription.Subscription | None = None
         self.sub_eff: rclpy.subscription.Subscription | None = None
@@ -118,6 +119,21 @@ class _Robot:
                 model.actuator_biasprm[actuator_id, 1:3] = 0.0
         self._released_model = model
 
+    def command_initial_positions(self) -> None:
+        """Put every position servo of a joint with an initial position at it."""
+        store = get_scene_store()
+        model = store.get_model(self.env_id)
+        data = store.get_data(self.env_id)
+        if model is None or data is None:
+            return
+        if self._model is not model:
+            self.resolve(model)
+        for joint, position in self.initial_positions.items():
+            actuator_id = self._pos_ids.get(self.actuators.get(joint, ('', '', ''))[0])
+            if actuator_id is not None:
+                self._staged[actuator_id] = position
+                data.ctrl[actuator_id] = position
+
     def apply_and_publish(self, sim_time: float) -> None:
         """Apply staged ctrl onto data, then publish joint states (rate-limited)."""
         store = get_scene_store()
@@ -145,7 +161,7 @@ class _Robot:
         joint_names: tuple[str, ...],
     ) -> sensor_msgs.msg.JointState:
         msg = sensor_msgs.msg.JointState()
-        msg.header.stamp = _make_stamp(sim_time)
+        msg.header.stamp = make_stamp(sim_time)
         names: list[str] = []
         positions: list[float] = []
         velocities: list[float] = []
@@ -331,6 +347,7 @@ def _post_spawn(
     actuator_map = _pending.pop(robot_entry.prim_name, {})
     robot = _Robot(env_id, tuple(joint_names), actuator_map, robot_entry.prim_name)
     robot.mjcf_joints = _pending_mjcf.pop(robot_entry.prim_name, {})
+    robot.initial_positions = robot_entry.initial_positions
     _apply_initial_positions(env_id, robot, robot_entry.initial_positions)
     ns = _namespace(robot_entry)
     node = hooks.get_node()
@@ -360,6 +377,14 @@ def _post_spawn(
     _robots[(env_id, name)] = robot
 
 
+def command_initial_positions(env_id: int, prim_name: str) -> None:
+    """Put the position servos of the robot rooted at prim_name at their initial positions, nothing for any other body."""
+    key = sanitize_id(prim_name)
+    for robot in _robots.values():
+        if robot.env_id == env_id and robot.prim_name == key:
+            robot.command_initial_positions()
+
+
 def _despawn(env_id: int, robot_entry: RobotEntry) -> None:
     node = hooks.get_node()
     for key, robot in list(_robots.items()):
@@ -383,14 +408,6 @@ def _pump() -> None:
     store = get_scene_store()
     for robot in _robots.values():
         robot.apply_and_publish(store.get_clock_time(robot.env_id))
-
-
-def _make_stamp(sim_time: float) -> builtin_interfaces.msg.Time:
-    """Build a ROS time stamp from the per-env sim clock, matching the odom subsystem."""
-    stamp = builtin_interfaces.msg.Time()
-    stamp.sec = int(sim_time)
-    stamp.nanosec = int(round((sim_time - int(sim_time)) * 1e9))
-    return stamp
 
 
 def _namespace(robot_entry: RobotEntry) -> str:

@@ -3,12 +3,14 @@ from pathlib import Path
 
 import mujoco
 import pytest
+import rclpy
 import sensor_msgs.msg
+from arena_mujoco_msgs.srv import SpawnUrdf
 
-from arena_mujoco import context, control
+from arena_mujoco import context, control, hooks
 from arena_mujoco.drives import joint_drives
 from arena_mujoco.scene import SceneStore
-from arena_mujoco.services.SpawnUrdf import RobotEntry, _attach_robot, _initial_positions, _mimics, _mujoco_compat
+from arena_mujoco.services.SpawnUrdf import RobotEntry, _attach_robot, _initial_positions, _mimics, _mujoco_compat, spawn_urdf_service
 
 _URDF = """<robot name="arm">
   <link name="base"><inertial><mass value="5"/><inertia ixx="0.05" iyy="0.05" izz="0.05" ixy="0" ixz="0" iyz="0"/></inertial></link>
@@ -140,3 +142,26 @@ def test_a_position_driven_joint_loses_its_urdf_damping(urdf: Path):
     compat, _, _ = _mujoco_compat(str(urdf))
     dynamics = ET.parse(compat).getroot().find("joint[@name='shoulder']/dynamics")
     assert dynamics is None or 'damping' not in dynamics.attrib
+
+
+@pytest.fixture
+def node():
+    rclpy.init()
+    node = rclpy.create_node('drive_train')
+    hooks.set_node(node)
+    yield node
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+def test_an_authored_drive_train_replaces_the_armature_floor(tmp_path: Path, node):
+    path = tmp_path / 'train.urdf'
+    path.write_text(_URDF.replace(P_PARAMS, P_PARAMS + '<param name="armature">0.01</param><param name="frictionloss">0.1</param>'))
+    store = SceneStore()
+    context.set_scene_store(store)
+    request = SpawnUrdf.Request(env_id=0, name='arm', robot_model='arm', urdf_path=str(path), base_frame='base', tf_prefix='env_0/arm/')
+    assert spawn_urdf_service.kwargs['callback'](request, SpawnUrdf.Response()).path
+    model = store.get_model(0)
+    dof = model.joint('arm_shoulder').dofadr[0]
+    assert float(model.dof_armature[dof]) == pytest.approx(0.01)
+    assert float(model.dof_frictionloss[dof]) == pytest.approx(0.1)

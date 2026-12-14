@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from arena_mujoco_msgs.srv import EditPrims
 
+from arena_mujoco import control
 from arena_mujoco.context import get_scene_store
 from arena_mujoco.mesh_mat import scale_body
 
@@ -30,6 +31,8 @@ def _edit_prims_cb(
                 pose.orientation.y,
                 pose.orientation.z,
             )
+            if request.stand:
+                control.command_initial_positions(env_id, prim.name)
             ok = store.set_body_pose(env_id, prim.name, pos, quat)
 
         if request.scale:
