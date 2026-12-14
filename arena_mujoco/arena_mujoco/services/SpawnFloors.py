@@ -20,7 +20,7 @@ def _spawn_floor(env_id: int, floor: Floor) -> bool:
 
     cx = float(floor.pos.x)
     cy = float(floor.pos.y)
-    cz = float(floor.pos.z) + _FLOOR_THICKNESS / 2.0
+    cz = float(floor.pos.z) - _FLOOR_THICKNESS / 2.0
 
     raw_name = floor.name
     cache = store.asset_cache(env_id)

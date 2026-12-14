@@ -12,6 +12,8 @@ class JointDrive:
     kd: float
     effort: float
     kind: str
+    armature: float | None = None
+    frictionloss: float | None = None
 
 
 def joint_drives(urdf_path: str) -> dict[str, JointDrive]:
@@ -25,5 +27,12 @@ def joint_drives(urdf_path: str) -> dict[str, JointDrive]:
             params = {p.get('name'): (p.text or '').strip() for p in entry.findall('param')}
             if not name or kind is None or not {'kp', 'kd', 'effort'} <= params.keys():
                 continue
-            drives[name.replace('-', '_')] = JointDrive(float(params['kp']), float(params['kd']), float(params['effort']), kind)
+            drives[name.replace('-', '_')] = JointDrive(
+                float(params['kp']),
+                float(params['kd']),
+                float(params['effort']),
+                kind,
+                armature=float(params['armature']) if 'armature' in params else None,
+                frictionloss=float(params['frictionloss']) if 'frictionloss' in params else None,
+            )
     return drives

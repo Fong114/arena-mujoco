@@ -7,15 +7,16 @@ from typing import TYPE_CHECKING
 
 import geometry_msgs.msg
 import nav_msgs.msg
-import tf2_ros
-from builtin_interfaces.msg import Time
+import tf2_msgs.msg
 
 from arena_mujoco import hooks
 from arena_mujoco.context import get_scene_store
+from arena_mujoco.stamp import make_stamp
 
 if TYPE_CHECKING:
     import mujoco
     import rclpy.publisher
+    from builtin_interfaces.msg import Time
 
     from arena_mujoco.services.SpawnUrdf import RobotEntry
 
@@ -31,17 +32,11 @@ class _RobotOdom:
     odom_pub: rclpy.publisher.Publisher | None
     last_pub_time: float = field(default=-1.0)
     map_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    tf_topic: str = '/tf'
 
 
 _entries: list[_RobotOdom] = []
-_broadcaster: tf2_ros.TransformBroadcaster | None = None
-
-
-def _make_stamp(sim_time: float) -> Time:
-    t = Time()
-    t.sec = int(sim_time)
-    t.nanosec = int(round((sim_time - int(sim_time)) * 1e9))
-    return t
+_tf_pubs: dict[str, rclpy.publisher.Publisher] = {}
 
 
 def _post_spawn(
@@ -56,9 +51,8 @@ def _post_spawn(
     odom_frame_id = f'{robot_entry.tf_prefix}odom'
 
     odom_pub = node.create_publisher(nav_msgs.msg.Odometry, odom_topic, 10) if odom_topic else None
-    global _broadcaster
-    if _broadcaster is None:
-        _broadcaster = tf2_ros.TransformBroadcaster(node)
+    if robot_entry.tf_topic not in _tf_pubs:
+        _tf_pubs[robot_entry.tf_topic] = node.create_publisher(tf2_msgs.msg.TFMessage, robot_entry.tf_topic, 100)
 
     _entries.append(
         _RobotOdom(
@@ -69,6 +63,7 @@ def _post_spawn(
             odom_frame_id=odom_frame_id,
             localization=robot_entry.localization,
             odom_pub=odom_pub,
+            tf_topic=robot_entry.tf_topic,
         )
     )
 
@@ -105,6 +100,8 @@ def _despawn(env_id: int, robot_entry: RobotEntry) -> None:
         if entry.odom_pub is not None:
             node.destroy_publisher(entry.odom_pub)
         _entries.remove(entry)
+        if all(e.tf_topic != entry.tf_topic for e in _entries):
+            node.destroy_publisher(_tf_pubs.pop(entry.tf_topic))
 
 
 def _freejoint_twist(
@@ -130,7 +127,7 @@ def _pump() -> None:
     import mujoco as mj
 
     store = get_scene_store()
-    transforms: list[geometry_msgs.msg.TransformStamped] = []
+    transforms: dict[str, list[geometry_msgs.msg.TransformStamped]] = {}
 
     for entry in _entries:
         sim_time = store.get_clock_time(entry.env_id)
@@ -144,7 +141,7 @@ def _pump() -> None:
             continue
         (px, py, pz), (qw, qx, qy, qz) = pose
 
-        stamp = _make_stamp(sim_time)
+        stamp = make_stamp(sim_time)
         child_frame = f'{entry.tf_prefix}{entry.base_frame}'
 
         tf_msg = geometry_msgs.msg.TransformStamped()
@@ -158,9 +155,7 @@ def _pump() -> None:
         tf_msg.transform.rotation.x = qx
         tf_msg.transform.rotation.y = qy
         tf_msg.transform.rotation.z = qz
-        transforms.append(tf_msg)
-
-        transforms.append(_map_transform(entry, stamp))
+        transforms.setdefault(entry.tf_topic, []).extend((tf_msg, _map_transform(entry, stamp)))
 
         if entry.odom_pub is None:
             continue
@@ -192,9 +187,8 @@ def _pump() -> None:
 
         entry.odom_pub.publish(odom)
 
-    if transforms:
-        assert _broadcaster is not None
-        _broadcaster.sendTransform(transforms)
+    for topic, batch in transforms.items():
+        _tf_pubs[topic].publish(tf2_msgs.msg.TFMessage(transforms=batch))
 
 
 hooks.register_post_spawn(_post_spawn)

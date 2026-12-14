@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import math
 import re
 from dataclasses import dataclass
@@ -9,8 +10,10 @@ from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
+from arena_people_msgs.msg import BodyPose, Pedestrian, PedestrianFrame
 from arena_people_msgs.srv import SpawnPedestrians
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Point, Pose, Quaternion, Vector3
+from sensor_msgs.msg import JointState
 
 from arena_mujoco import context, hooks
 from arena_mujoco.humans import Rig, Wire, actor_rig, add_skin, joint_poses, quaternion_matrix
@@ -20,8 +23,6 @@ from .utils import Service
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from arena_people_msgs.msg import Pedestrian
 
 _POOL_SIZE = 64
 
@@ -136,10 +137,43 @@ def _wire(pedestrian: Pedestrian) -> Wire:
     body = pedestrian.body
     offset = body.root_offset
     return Wire(
-        rotations={name: quaternion_matrix((q.x, q.y, q.z, q.w)) for name, q in zip(body.joints, body.rotations, strict=False)},
+        rotations={name: quaternion_matrix(tuple(q)) for name, q in zip(body.joints, np.frombuffer(body.rotations, dtype=np.float32).reshape(-1, 4).tolist(), strict=False)},
         offset=np.array((offset.x, offset.y, offset.z)),
         angles=dict(zip(pedestrian.joint_state.name, pedestrian.joint_state.position, strict=False)),
     )
+
+
+def frame_pedestrians(frame: PedestrianFrame) -> list[Pedestrian]:
+    """The rows of a roster frame as pedestrians carrying what the pose updates read, joints with a NaN rotation dropped."""
+    count = len(frame.name)
+    position = np.frombuffer(frame.position, dtype=np.float64).reshape(count, 3).tolist()
+    orientation = np.frombuffer(frame.orientation, dtype=np.float64).reshape(count, 4).tolist()
+    joints = list(frame.joints)
+    rotations = np.frombuffer(frame.body_rotations, dtype=np.float32).reshape(count, len(joints), 4)
+    root_offset = np.frombuffer(frame.body_root_offset, dtype=np.float32).reshape(count, 3).tolist()
+    posed = np.asarray(~np.isnan(rotations).any(axis=2))
+    driven = frame.driven_offset
+    model_uri, driven_name = list(frame.model_uri), list(frame.driven_name)
+    pedestrians = []
+    for i, name in enumerate(frame.name):
+        keep = posed[i]
+        body = BodyPose()
+        if keep.any():
+            body = BodyPose(
+                joints=[joint for joint, kept in zip(joints, keep, strict=True) if kept],
+                rotations=array.array('f', rotations[i][keep].tobytes()),
+                root_offset=Vector3(x=root_offset[i][0], y=root_offset[i][1], z=root_offset[i][2]),
+            )
+        pedestrians.append(
+            Pedestrian(
+                name=name,
+                model_uri=model_uri[i],
+                pose=Pose(position=Point(x=position[i][0], y=position[i][1], z=position[i][2]), orientation=Quaternion(x=orientation[i][0], y=orientation[i][1], z=orientation[i][2], w=orientation[i][3])),
+                body=body,
+                joint_state=JointState(name=driven_name[driven[i] : driven[i + 1]], position=list(frame.driven_position[driven[i] : driven[i + 1]])),
+            )
+        )
+    return pedestrians
 
 
 def _drive_joints(pedestrians: Sequence[Pedestrian]) -> None:
@@ -318,4 +352,4 @@ spawn_pedestrians_service = Service(
     callback=_spawn_pedestrians_cb,
 )
 
-__all__ = ['place_pedestrian', 'release_pedestrians', 'reset_env', 'spawn_pedestrians_service', 'update_pedestrians']
+__all__ = ['frame_pedestrians', 'place_pedestrian', 'release_pedestrians', 'reset_env', 'spawn_pedestrians_service', 'update_pedestrians']

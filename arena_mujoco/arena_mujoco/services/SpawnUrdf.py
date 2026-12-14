@@ -6,7 +6,7 @@ import logging
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import mujoco
 from arena_mujoco_msgs.srv import SpawnUrdf
@@ -142,6 +142,7 @@ class RobotEntry:
     command_interfaces: dict[str, tuple[str, ...]]
     urdf_sensors: dict[str, UrdfSensor]
     sensors: tuple[SensorSpec, ...]
+    tf_topic: str = '/tf'
     initial_positions: dict[str, float] = field(default_factory=dict)
     mimics: dict[str, tuple[str, float, float]] = field(default_factory=dict)
     drives: dict[str, JointDrive] = field(default_factory=dict)
@@ -153,6 +154,11 @@ _robots: dict[tuple[int, str], RobotEntry] = {}
 def get_robot(env_id: int, name: str) -> RobotEntry | None:
     """Return the spawn record for (env_id, name), or None if no robot was spawned under it."""
     return _robots.get((env_id, name))
+
+
+def robot_body(name: str) -> str | None:
+    """Root body id of the robot spawned under name in any env, None without one."""
+    return next((entry.prim_name for (_, robot), entry in _robots.items() if robot == name), None)
 
 
 def frame_body(env_id: int, frame: str) -> str | None:
@@ -345,6 +351,16 @@ def _armature_floor(joint: mujoco.MjsJoint) -> float:
     return min(_JOINT_ARMATURE, max(abs(low), abs(high)) / _MIN_JOINT_ACCELERATION)
 
 
+def _apply_drive_train(joint: mujoco.MjsJoint, drive: JointDrive | None) -> None:
+    """Give joint its drive's authored armature and friction loss, else at least the armature floor."""
+    if drive is not None and drive.armature is not None:
+        joint.armature = drive.armature
+    else:
+        joint.armature = max(joint.armature, _armature_floor(joint))
+    if drive is not None and drive.frictionloss is not None:
+        joint.frictionloss = drive.frictionloss
+
+
 def _pose_to_mujoco(
     pose: Pose,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
@@ -397,8 +413,9 @@ def _spawn_urdf_cb(
     robot_spec = mujoco.MjSpec.from_file(compat_path)
     _apply_mesh_parts(robot_spec)
 
+    drives = joint_drives(request.urdf_path)
     for joint in robot_spec.joints:
-        joint.armature = max(joint.armature, _armature_floor(joint))
+        _apply_drive_train(joint, drives.get(joint.name))
 
     joint_names = tuple(joint.name for joint in robot_spec.joints if joint.name)
     add_rollers(robot_spec, roller_wheels(ET.parse(request.urdf_path).getroot()))
@@ -433,14 +450,17 @@ def _spawn_urdf_cb(
         joint_states_topic=request.joint_states_topic,
         cmd_vel_topic=request.cmd_vel_topic,
         odom_topic=request.odom_topic,
+        tf_topic=request.tf_topic or '/tf',
         command_interfaces=command_interfaces,
         urdf_sensors=sensors,
         sensors=tuple(SensorSpec(name=item.name, type=item.type, topic=item.topic, frame=item.frame, sensor=item.sensor or None) for item in request.sensors),
         initial_positions=_initial_positions(request.urdf_path),
         mimics=_mimics(request.urdf_path),
-        drives=joint_drives(request.urdf_path),
+        drives=drives,
     )
 
+    if request.localization:
+        store.hold_body(env_id, cast(mujoco.MjsBody, captured['root']))
     try:
         hooks.fire_pre_compile(env_id, captured['spec'], captured['root'], entry, list(joint_names))
     except ValueError as exc:
@@ -484,4 +504,4 @@ spawn_urdf_service = Service(
     callback=_spawn_urdf_cb,
 )
 
-__all__ = ['frame_body', 'get_robot', 'spawn_urdf_service']
+__all__ = ['frame_body', 'get_robot', 'robot_body', 'spawn_urdf_service']

@@ -18,9 +18,10 @@ from viewport_control_msgs.srv import ViewportCapture, ViewportSetProjection, Vi
 
 from arena_mujoco.lights import lighting
 from arena_mujoco.odom import frame_map_offset
-from arena_mujoco.sensors.core import get_renderer, make_stamp
+from arena_mujoco.sensors.core import get_renderer
 from arena_mujoco.services.SpawnCeilings import CEILING_GROUP
 from arena_mujoco.services.SpawnUrdf import frame_body
+from arena_mujoco.stamp import make_stamp
 
 from .camera import Lens, orbit_of, pose_of, render
 from .controller import Keyframe, Pose, ViewportController

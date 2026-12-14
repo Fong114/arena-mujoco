@@ -18,6 +18,7 @@ from arena_mujoco.sensors.camera import (
 from arena_mujoco.sensors.contact import contacts_message, outside_contacts
 from arena_mujoco.sensors.core import get_publisher_class
 from arena_mujoco.sensors.laser import LidarGeometry, PointCloudPublisher, cast_rays, lidar_geometry, own_geoms, worker_datas
+from arena_mujoco.sensors.rays import RayFan, cast_fans
 from arena_mujoco.services.SpawnUrdf import UrdfSensor, urdf_sensors
 
 _URDF = """<robot name="r">
@@ -321,6 +322,54 @@ def test_a_fan_cast_across_threads_keeps_ray_order(store: SceneStore):
     one_by_one = np.concatenate([cast_rays(model, data, site, rays[i : i + 64], nothing, range_min=0.05, range_max=8.0) for i in range(0, len(rays), 64)])
     assert np.isfinite(fan).sum() > 500
     np.testing.assert_array_equal(fan, one_by_one)
+
+
+def _lidar_carrier(name: str, pos: tuple[float, float, float]):
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        body = spec.worldbody.add_body(name=name, pos=list(pos))
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.2, 0.2, 0.2])
+        body.add_site(name=f'{name}_lidar', pos=[0.0, 0.0, 0.1])
+        return body
+
+    return build
+
+
+def test_fans_of_every_env_cast_in_one_round_match_their_own_casts(store: SceneStore):
+    rings = tuple(np.linspace(-0.26, 0.26, 16).tolist())
+    geometry = LidarGeometry(-math.pi, math.pi, 640, rings, 0.05, 8.0, 10.0)
+    cloud, scan = geometry.directions(rings), geometry.directions((geometry.scan_elevation,))
+    fans, alone = [], []
+    for env in range(3):
+        store.ensure_env(env)
+        store.add_body(env, _lidar_carrier('base', (0.0, 0.0, 0.5)))
+        store.add_body(env, _box('wall', (1.0 + env, 0.0, 1.0), (0.1, 5.0, 1.0), [0.0, 0.0, 1.0, 1.0]))
+        store.recompile(env)
+        model, data = store.get_model(env), store.get_data(env)
+        mujoco.mj_forward(model, data)
+        site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'base_lidar')
+        hidden = own_geoms(model, site)
+        workers = worker_datas(model, len(cloud))
+        fans += [RayFan(model, data, site, scan, hidden, 0.05, 8.0), RayFan(model, data, site, cloud, hidden, 0.05, 8.0, workers)]
+        alone += [cast_rays(model, data, site, scan, hidden, 0.05, 8.0), cast_rays(model, data, site, cloud, hidden, 0.05, 8.0, workers)]
+    cast_fans(fans)
+    for fan, expected in zip(fans, alone, strict=True):
+        np.testing.assert_array_equal(fan.ranges, expected)
+    assert [float(fan.ranges[320]) for fan in fans[::2]] == pytest.approx([0.9, 1.9, 2.9], abs=1e-3)
+
+
+def test_two_carriers_in_one_env_each_see_the_other(store: SceneStore):
+    store.add_body(0, _lidar_carrier('a', (0.0, 0.0, 0.5)))
+    store.add_body(0, _lidar_carrier('b', (2.0, 0.0, 0.5)))
+    store.recompile(0)
+    model, data = store.get_model(0), store.get_data(0)
+    mujoco.mj_forward(model, data)
+    groups = model.geom_group.copy()
+    sites = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f'{name}_lidar') for name in ('a', 'b')]
+    toward = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+    fans = [RayFan(model, data, site, toward[i : i + 1], own_geoms(model, site), 0.05, 8.0) for i, site in enumerate(sites)]
+    cast_fans(fans)
+    assert [float(fan.ranges[0]) for fan in fans] == pytest.approx([1.8, 1.8], abs=1e-3)
+    np.testing.assert_array_equal(model.geom_group, groups)
 
 
 def test_near_plane_stays_at_a_centimeter_with_bodies_parked_far_away(store: SceneStore, offscreen: None):

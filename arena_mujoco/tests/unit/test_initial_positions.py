@@ -2,6 +2,7 @@ from pathlib import Path
 
 import mujoco
 import pytest
+import sensor_msgs.msg
 
 from arena_mujoco import context, control
 from arena_mujoco.scene import SceneStore
@@ -81,3 +82,98 @@ def test_a_welded_robot_stays_where_it_is_teleported_across_a_recompile(tmp_path
     pos, quat = store.get_body_pose(0, 'r_base')
     assert pos == pytest.approx((5.0, 6.0, 0.0))
     assert quat == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+
+def _floating_robot(tmp_path: Path) -> SceneStore:
+    urdf = tmp_path / 'r.urdf'
+    urdf.write_text(_URDF)
+    robot_spec = mujoco.MjSpec.from_file(_mujoco_compat(str(urdf))[0])
+    store = SceneStore()
+    store.ensure_env(0)
+    store.add_body(0, lambda spec: _attach_robot(spec, store.asset_cache(0), robot_spec, 'r_', 'base', (0.0, 0.0, 5.0), (1.0, 0.0, 0.0, 0.0), True))
+    spec = store.get_spec(0)
+    assert spec is not None
+    store.hold_body(0, spec.body('r_base'))
+    store.recompile(0)
+    return store
+
+
+def test_a_floating_robot_is_held_at_its_spawn_pose_until_its_first_teleport(tmp_path: Path):
+    store = _floating_robot(tmp_path)
+    store.step(500)
+    assert store.get_body_pose(0, 'r_base')[0] == pytest.approx((0.0, 0.0, 5.0), abs=0.02)
+    assert store.set_body_pose(0, 'r_base', (1.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    store.step(100)
+    assert store.get_body_pose(0, 'r_base')[0][2] < 2.9
+
+
+def test_a_teleported_robot_stays_free_after_a_deletion_and_a_recompile(tmp_path: Path):
+    store = _floating_robot(tmp_path)
+    store.add_body(0, lambda spec: spec.worldbody.add_body(name='box'))
+    store.recompile(0)
+    assert store.remove(0, 'box')
+    store.recompile(0)
+    assert store.set_body_pose(0, 'r_base', (1.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    store.recompile(0)
+    store.step(100)
+    assert store.get_body_pose(0, 'r_base')[0][2] < 2.9
+
+
+def test_a_held_robot_can_be_removed(tmp_path: Path):
+    store = _floating_robot(tmp_path)
+    assert store.remove(0, 'r_base')
+    store.recompile(0)
+    assert store.get_body_pose(0, 'r_base') is None
+
+
+def test_a_teleport_stops_the_robot_and_puts_servo_joints_at_their_targets(tmp_path: Path):
+    urdf = tmp_path / 'r.urdf'
+    urdf.write_text(_URDF)
+    robot_spec = mujoco.MjSpec.from_file(_mujoco_compat(str(urdf))[0])
+    store = SceneStore()
+    store.ensure_env(0)
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        root = _attach_robot(spec, store.asset_cache(0), robot_spec, 'r_', 'base', (0.0, 0.0, 5.0), (1.0, 0.0, 0.0, 0.0), True)
+        knee = next(joint for joint in spec.joints if joint.name.endswith('knee'))
+        control._add_position_actuator(spec, knee, 'knee_pos', None)
+        return root
+
+    store.add_body(0, build)
+    store.recompile(0)
+    model, data = store.get_model(0), store.get_data(0)
+    assert model is not None and data is not None
+    data.ctrl[model.actuator('knee_pos').id] = 0.4
+    data.qvel[:] = 1.0
+    assert store.set_body_pose(0, 'r_base', (0.0, 0.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+    knee = next(model.joint(i) for i in range(model.njnt) if model.joint(i).name.endswith('knee'))
+    assert data.qpos[knee.qposadr[0]] == pytest.approx(0.4)
+    assert not data.qvel.any()
+
+
+def test_a_robot_is_commanded_back_to_its_initial_positions(tmp_path: Path):
+    urdf = tmp_path / 'r.urdf'
+    urdf.write_text(_URDF)
+    robot_spec = mujoco.MjSpec.from_file(_mujoco_compat(str(urdf))[0])
+    store = SceneStore()
+    store.ensure_env(0)
+    context.set_scene_store(store)
+
+    def build(spec: mujoco.MjSpec) -> mujoco.MjsBody:
+        root = _attach_robot(spec, store.asset_cache(0), robot_spec, 'r_', 'base', (0.0, 0.0, 5.0), (1.0, 0.0, 0.0, 0.0), True)
+        knee = next(joint for joint in spec.joints if joint.name.endswith('knee'))
+        control._add_position_actuator(spec, knee, 'knee_pos', None)
+        return root
+
+    store.add_body(0, build)
+    store.recompile(0)
+    robot = control._Robot(0, ('knee',), {'knee': ('knee_pos', '', '')}, 'r_base')
+    robot.initial_positions = _initial_positions(str(urdf))
+    robot.resolve(store.get_model(0))
+    robot.stage_position(sensor_msgs.msg.JointState(name=['knee'], position=[-1.2]))
+    robot.command_initial_positions()
+    data = store.get_data(0)
+    assert data is not None
+    assert data.ctrl[0] == pytest.approx(0.7)
+    robot.apply_and_publish(0.0)
+    assert data.ctrl[0] == pytest.approx(0.7)

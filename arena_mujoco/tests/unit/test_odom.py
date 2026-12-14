@@ -1,10 +1,12 @@
 import pytest
+import rclpy
 from arena_mujoco_msgs.srv import SetMapOffset
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import Vector3
 
-from arena_mujoco import odom
+from arena_mujoco import hooks, odom
 from arena_mujoco.services.SetMapOffset import _set_map_offset_cb
+from arena_mujoco.services.SpawnUrdf import RobotEntry
 
 _JACKAL = 'env_0_Robots_jackal_base_link'
 
@@ -64,3 +66,43 @@ def test_a_robot_frame_takes_its_robots_map_offset_and_other_frames_stay_zero(ro
     assert odom.frame_map_offset(0, 'env_0/jackal/lidar') == (0.0, 0.0, 0.0)
     assert odom.frame_map_offset(0, 'env_1/jackal/lidar') == (0.0, 0.0, 0.0)
     assert odom.frame_map_offset(1, 'env_1/map') == (0.0, 0.0, 0.0)
+
+
+def _spawn(env_id: int, name: str) -> RobotEntry:
+    entry = RobotEntry(
+        robot_model='jackal',
+        tf_prefix=f'env_{env_id}/{name}/',
+        base_frame='base_link',
+        prim_name=f'env_{env_id}_Robots_{name}_base_link',
+        localization=False,
+        joint_names=(),
+        joint_states_topic='',
+        cmd_vel_topic='',
+        odom_topic='',
+        command_interfaces={},
+        urdf_sensors={},
+        sensors=(),
+        tf_topic=f'/arena/env_{env_id}/tf',
+    )
+    odom._post_spawn(env_id, name, entry, [])
+    return entry
+
+
+def test_the_tf_publisher_of_an_env_goes_with_its_last_robot():
+    context = rclpy.Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node('odom_tf_publishers', context=context)
+    hooks.set_node(node)
+    try:
+        first, second, other = _spawn(1, 'jackal'), _spawn(1, 'twin'), _spawn(2, 'jackal')
+        assert (node.count_publishers('/arena/env_1/tf'), node.count_publishers('/arena/env_2/tf')) == (1, 1)
+        odom._despawn(2, other)
+        assert (node.count_publishers('/arena/env_1/tf'), node.count_publishers('/arena/env_2/tf')) == (1, 0)
+        odom._despawn(1, first)
+        assert node.count_publishers('/arena/env_1/tf') == 1
+        odom._despawn(1, second)
+        assert node.count_publishers('/arena/env_1/tf') == 0
+        assert odom._tf_pubs == {}
+    finally:
+        node.destroy_node()
+        rclpy.shutdown(context=context)

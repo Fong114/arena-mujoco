@@ -25,7 +25,6 @@ _MOCAP_PARK = (0.0, 0.0, -1000.0)
 _MOCAP_CAPSULE_SIZE = (0.25, 0.6)
 MOCAP_CAPSULE_SUFFIX = '_capsule'
 
-PHYSICS_DT = 0.002
 MOVING_BODY_KG = 1000.0
 GROUND_Z = -3.0
 
@@ -90,6 +89,39 @@ class AssetCache:
         self._pending.clear()
 
 
+@dataclass(frozen=True)
+class LoopRates:
+    """Physics step, ROS tick and camera frame periods in seconds."""
+
+    physics: float = 0.002
+    ros: float = 0.02
+    render: float = 0.02
+
+    @property
+    def steps_per_tick(self) -> int:
+        """Physics steps in one ROS tick."""
+        return round(self.ros / self.physics)
+
+    @property
+    def ticks_per_render(self) -> int:
+        """ROS ticks between camera frames."""
+        return round(self.render / self.ros)
+
+    def validate(self) -> None:
+        """Raise ValueError unless every period is positive, ros a whole multiple of physics and render of ros."""
+        if min(self.physics, self.ros, self.render) <= 0:
+            raise ValueError(f'dt.physics {self.physics}, dt.ros {self.ros} and dt.render {self.render} must all be positive')
+        if not _whole_ratio(self.ros, self.physics):
+            raise ValueError(f'dt.ros {self.ros} is not a whole multiple of dt.physics {self.physics}')
+        if not _whole_ratio(self.render, self.ros):
+            raise ValueError(f'dt.render {self.render} is not a whole multiple of dt.ros {self.ros}')
+
+
+def _whole_ratio(value: float, base: float) -> bool:
+    ratio = value / base
+    return round(ratio) >= 1 and abs(ratio - round(ratio)) <= 1e-9 * round(ratio)
+
+
 @dataclass
 class _Carry:
     """One body held by a hand body: its pose in the hand frame and the collision bits it gave up."""
@@ -110,9 +142,9 @@ class _Carry:
 class _EnvScene:
     """Self-contained MuJoCo state for one env, isolated so a recompile never touches a sibling."""
 
-    def __init__(self, env_id: int, capture_size: tuple[int, int]) -> None:
+    def __init__(self, env_id: int, capture_size: tuple[int, int], timestep: float) -> None:
         self.env_id = env_id
-        self.spec: mujoco.MjSpec = _new_world_spec(capture_size)
+        self.spec: mujoco.MjSpec = _new_world_spec(capture_size, timestep)
         self.model: mujoco.MjModel | None = None
         self.data: mujoco.MjData | None = None
         self.names: set[str] = set()
@@ -124,6 +156,7 @@ class _EnvScene:
         self.mocap_names: dict[int, str] = {}
         self.bones: dict[int, list[str]] = {}
         self.bone_ids: dict[int, np.ndarray] = {}
+        self.settle_ids: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.mocap_free: list[int] = []
         self._mocap_next: int = 0
         self.model_edits: int = 0
@@ -132,11 +165,11 @@ class _EnvScene:
         self.carried: dict[str, _Carry] = {}
 
 
-def _new_world_spec(capture_size: tuple[int, int]) -> mujoco.MjSpec:
+def _new_world_spec(capture_size: tuple[int, int], timestep: float) -> mujoco.MjSpec:
     """Build a fresh spec with a ground plane, the default lighting and the spare lights world lights are written into."""
     spec = mujoco.MjSpec()
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.option.timestep = PHYSICS_DT
+    spec.option.timestep = timestep
     spec.stat.extent = _RENDER_EXTENT_M
     spec.visual.map.znear = _RENDER_ZNEAR_M / _RENDER_EXTENT_M
     spec.visual.quality.numquads = _BOX_FACE_QUADS
@@ -277,13 +310,44 @@ def _apply_carry(scene: _EnvScene) -> None:
             model.body_quat[carry.body_id] = carry.quat
 
 
-def _subtree_geoms(model: mujoco.MjModel, root: int) -> np.ndarray:
-    """Ids of the geoms of body root and every body below it."""
+_JOINT_DOFS = {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3, int(mujoco.mjtJoint.mjJNT_SLIDE): 1, int(mujoco.mjtJoint.mjJNT_HINGE): 1}
+
+
+def _subtree(model: mujoco.MjModel, root: int) -> np.ndarray:
+    """Mask of body root and every body below it."""
     below = np.zeros(model.nbody, dtype=bool)
     below[root] = True
     for body_id in range(root + 1, model.nbody):
         below[body_id] = below[model.body_parentid[body_id]]
-    return np.flatnonzero(below[model.geom_bodyid])
+    return below
+
+
+def _settle_ids(model: mujoco.MjModel, root: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dofs of the joints of body root and below, and the qpos address and actuator of each one-dof joint there an affine actuator drives."""
+    below = _subtree(model, root)
+    dofs = [dof for joint_id in np.flatnonzero(below[model.jnt_bodyid]) for dof in range(int(model.jnt_dofadr[joint_id]), int(model.jnt_dofadr[joint_id]) + _JOINT_DOFS[int(model.jnt_type[joint_id])])]
+    qpos: list[int] = []
+    actuators: list[int] = []
+    affine = (model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT) & (model.actuator_biastype == mujoco.mjtBias.mjBIAS_AFFINE)
+    for actuator_id in np.flatnonzero(affine):
+        joint_id = int(model.actuator_trnid[actuator_id, 0])
+        if below[model.jnt_bodyid[joint_id]] and _JOINT_DOFS[int(model.jnt_type[joint_id])] == 1:
+            qpos.append(int(model.jnt_qposadr[joint_id]))
+            actuators.append(int(actuator_id))
+    return np.array(dofs, dtype=int), np.array(qpos, dtype=int), np.array(actuators, dtype=int)
+
+
+def _settle_subtree(model: mujoco.MjModel, data: mujoco.MjData, ids: tuple[np.ndarray, np.ndarray, np.ndarray]) -> None:
+    """Stop every joint of the subtree `ids` came from, each joint a position servo drives at its target."""
+    dofs, qpos, actuators = ids
+    data.qvel[dofs] = 0.0
+    servo = model.actuator_biasprm[actuators, 1] != 0.0
+    data.qpos[qpos[servo]] = data.ctrl[actuators[servo]]
+
+
+def _subtree_geoms(model: mujoco.MjModel, root: int) -> np.ndarray:
+    """Ids of the geoms of body root and every body below it."""
+    return np.flatnonzero(_subtree(model, root)[model.geom_bodyid])
 
 
 def _gap(model: mujoco.MjModel, data: mujoco.MjData, first: np.ndarray, second: np.ndarray, limit: float) -> float:
@@ -313,17 +377,38 @@ def _step_scene(scene: _EnvScene, n: int) -> None:
 class SceneStore:
     """Per-env MuJoCo scene registry owning one MjModel/MjData per env."""
 
-    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE) -> None:
+    def __init__(self, capture_size: tuple[int, int] = DEFAULT_CAPTURE_SIZE, rates: LoopRates | None = None) -> None:
         self.capture_size = capture_size
+        self.rates = rates or LoopRates()
         self._envs: dict[int, _EnvScene] = {}
-        self.time = 0.0
+        self._time_base = 0.0
+        self._ticks = 0
         self._pool = ThreadPoolExecutor(max_workers=_STEP_WORKERS, thread_name_prefix='mj_step')
+
+    def set_rates(self, rates: LoopRates) -> None:
+        """Apply rates to every env, existing models included, raising ValueError for an inconsistent set."""
+        rates.validate()
+        self._time_base, self._ticks = self.time, 0
+        self.rates = rates
+        for scene in self._envs.values():
+            scene.spec.option.timestep = rates.physics
+            if scene.model is not None:
+                scene.model.opt.timestep = rates.physics
+
+    @property
+    def time(self) -> float:
+        """Shared sim clock in seconds, whole physics steps past the last rebase."""
+        return self._time_base + self._ticks * self.rates.physics
+
+    @time.setter
+    def time(self, value: float) -> None:
+        self._time_base, self._ticks = value, 0
 
     def ensure_env(self, env_id: int) -> None:
         """Create and compile an empty scene for env_id if it does not exist yet."""
         if env_id in self._envs:
             return
-        scene = _EnvScene(env_id, self.capture_size)
+        scene = _EnvScene(env_id, self.capture_size, self.rates.physics)
         self._envs[env_id] = scene
         self.recompile(env_id)
         assert scene.data is not None
@@ -435,6 +520,7 @@ class SceneStore:
         scene.data = new_data
         scene.dirty = False
         scene.bone_ids.clear()
+        scene.settle_ids.clear()
         _resolve_drive(scene)
         _resolve_carry(scene)
         if rejected is not None:
@@ -472,6 +558,20 @@ class SceneStore:
         quat: tuple[float, float, float, float],
     ) -> bool:
         """Teleport a body to pos + quat(wxyz), returns False if unknown."""
+        if not self.place_body(env_id, name, pos, quat):
+            return False
+        scene = self._require(env_id)
+        mujoco.mj_forward(scene.model, scene.data)
+        return True
+
+    def place_body(
+        self,
+        env_id: int,
+        name: str,
+        pos: tuple[float, float, float],
+        quat: tuple[float, float, float, float],
+    ) -> bool:
+        """Set the pose of a body in its parent without updating the kinematics, returns False if unknown."""
         scene = self._envs.get(env_id)
         if scene is None:
             return False
@@ -489,6 +589,11 @@ class SceneStore:
             qadr = int(model.jnt_qposadr[jnt_adr])
             data.qpos[qadr : qadr + 3] = pos
             data.qpos[qadr + 3 : qadr + 7] = quat
+            ids = scene.settle_ids.get(body_id)
+            if ids is None:
+                ids = scene.settle_ids[body_id] = _settle_ids(model, body_id)
+            _settle_subtree(model, data, ids)
+            self._release_hold(scene, sanitize_id(name))
         else:
             model.body_pos[body_id] = pos
             model.body_quat[body_id] = quat
@@ -496,8 +601,28 @@ class SceneStore:
             body = scene.spec.body(sanitize_id(name))
             body.pos = list(pos)
             body.quat = list(quat)
-        mujoco.mj_forward(model, data)
         return True
+
+    def hold_body(self, env_id: int, body: mujoco.MjsBody) -> None:
+        """Weld a free body added since the last compile to the world at its spawn pose until its first teleport."""
+        scene = self._require(env_id)
+        weld = scene.spec.add_equality()
+        weld.name = f'{body.name}_hold'
+        weld.type = mujoco.mjtEq.mjEQ_WELD
+        weld.objtype = mujoco.mjtObj.mjOBJ_BODY
+        weld.name1 = 'world'
+        weld.name2 = body.name
+        weld.data[0:3] = [0.0, 0.0, 0.0]
+
+    def _release_hold(self, scene: _EnvScene, name: str) -> None:
+        weld = scene.spec.equality(f'{name}_hold')
+        if weld is None or scene.model is None or scene.data is None:
+            return
+        weld.active = False
+        eq_id = mujoco.mj_name2id(scene.model, mujoco.mjtObj.mjOBJ_EQUALITY, weld.name)
+        if eq_id >= 0:
+            scene.model.eq_active0[eq_id] = False
+            scene.data.eq_active[eq_id] = False
 
     def set_body_velocity(self, env_id: int, name: str, velocity: tuple[float, float, float]) -> bool:
         """Drive a body added with a velocity at a new world-frame velocity, False for any other body."""
@@ -604,6 +729,10 @@ class SceneStore:
         _release(scene, names)
         return names
 
+    def env_ids(self) -> list[int]:
+        """Ids of the envs that have a scene."""
+        return list(self._envs)
+
     def get_clock_time(self, env_id: int) -> float:
         """Store clock, shared by every env, stamps /clock and sensors."""
         del env_id
@@ -647,7 +776,7 @@ class SceneStore:
 
     def step(self, n: int = 1) -> None:
         """Advance every env n physics steps, envs in parallel (mj_step releases the GIL)."""
-        self.time += n * PHYSICS_DT
+        self._ticks += n
         scenes = [scene for scene in self._envs.values() if scene.model is not None and scene.data is not None]
         if len(scenes) == 1:
             _step_scene(scenes[0], n)
@@ -884,6 +1013,7 @@ def parse_capture_size(value: str) -> tuple[int, int]:
 
 __all__ = [
     'AssetCache',
+    'LoopRates',
     'RejectedBodies',
     'SceneStore',
     'DEFAULT_CAPTURE_SIZE',
